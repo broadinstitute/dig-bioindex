@@ -2,6 +2,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import botocore.exceptions
 import orjson
 import pytest
 
@@ -9,7 +10,7 @@ from bioindex.lib import agent_tools
 from bioindex.lib.agent_tools import ToolInputError
 from bioindex.lib.index import Index
 from bioindex.lib.portal_context import PortalContext
-from tests.lib.fake_reader import make_reader, r_lines
+from tests.lib.fake_reader import fail_source, make_reader, r_lines
 
 BUILT = datetime(2026, 1, 1)
 
@@ -272,3 +273,57 @@ def test_the_result_is_held_to_the_configured_size(ctx, fetched):
     assert 0 < out["returned"] < 20
     assert len(orjson.dumps(out)) <= 700
     assert "rows dropped" in out["note"]
+
+
+# --- data files that could not be read ----------------------------------------
+
+def _denied(lines):
+    raise botocore.exceptions.ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "GetObject")
+
+
+def _missing(monkeypatch, *bad):
+    """
+    query.fetch hands out a reader over SRC whose sources at `bad` cannot be read.
+    """
+    reader = make_reader(monkeypatch, SRC)
+
+    for i in bad:
+        fail_source(monkeypatch, reader, i, _denied)
+
+    monkeypatch.setattr(agent_tools.query, "fetch", lambda *a, **k: reader)
+
+
+def test_a_data_file_that_could_not_be_read_makes_the_result_incomplete(ctx, monkeypatch):
+    _missing(monkeypatch, 1)
+
+    out = agent_tools.query_index(ctx, "gene-finder", ["T2D"], fields=["g"], order_by={"field": "p"})
+
+    # the rest is still served, but it is not the whole answer
+    assert [g for (g,) in out["rows"]] == ["b", "c", "g", "h", "a", "i"]
+    assert out["complete"] is False
+    assert out["note"] == "1 data file(s) could not be read; the result is missing their records"
+
+
+def test_a_missing_file_counts_even_when_the_limit_is_met(ctx, monkeypatch):
+    _missing(monkeypatch, 0)
+
+    out = agent_tools.query_index(ctx, "gene-finder", ["T2D"], fields=["g"], limit=2)
+
+    assert out["rows"] == [["d"], ["e"]]
+    assert out["complete"] is False
+    assert out["note"] == "1 data file(s) could not be read; the result is missing their records"
+
+
+def test_every_missing_file_is_counted(ctx, monkeypatch):
+    _missing(monkeypatch, 0, 2)
+
+    out = agent_tools.query_index(ctx, "gene-finder", ["T2D"], fields=["g"], order_by={"field": "p"})
+
+    assert out["rows"] == [["e"], ["d"], ["f"]]
+    assert out["note"] == "2 data file(s) could not be read; the result is missing their records"
+
+
+def test_a_whole_read_is_complete_and_has_no_note(ctx, fetched):
+    out = agent_tools.query_index(ctx, "gene-finder", ["T2D"], order_by={"field": "p"})
+
+    assert out["complete"] is True and out["note"] is None

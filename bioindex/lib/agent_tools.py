@@ -254,12 +254,18 @@ def query_index(ctx, index, keys, fields=None, where=None, order_by=None, limit=
     finally:
         _close(reader)
 
+    # the reader skips a data file it cannot read and serves the rest, so the
+    # rows can look whole when they are not
+    missing = len(reader.missing_sources)
+    partial = f"{missing} data file(s) could not be read; the result is missing their records" if missing else None
+
     return shape.render(
         selection,
         fields=fields,
         max_string=ctx.config.mcp_max_string,
         max_result_bytes=ctx.config.mcp_max_result_bytes,
         meta={"index": index, "keys": keys},
+        partial=partial,
     )
 
 

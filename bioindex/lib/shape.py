@@ -395,7 +395,7 @@ def _budget_note(selection: Selection, returned: int) -> str:
 
 
 def render(selection: Selection, *, fields: list[str] | None, max_string: int, max_result_bytes: int,
-           meta: dict) -> dict:
+           meta: dict, partial: str | None = None) -> dict:
     """
     Turn a selection into a compact columnar dict for an agent: one list of
     column names and, per record, a list of values in that order.
@@ -404,6 +404,10 @@ def render(selection: Selection, *, fields: list[str] | None, max_string: int, m
     fields no row has are still columns, of nulls, and are listed in
     `unknown_fields` so a misspelling is noticed. Long strings are cut to
     `max_string` characters. `meta` comes first, so that the keys here win.
+
+    `partial` is a reason the result is incomplete that the selection cannot
+    know of, such as data the reader could not get at. It makes the result
+    incomplete and goes in the note.
 
     The serialized result, note and all, is held to `max_result_bytes` by
     dropping rows from the end. If it is still over with no rows left, it is
@@ -422,6 +426,9 @@ def render(selection: Selection, *, fields: list[str] | None, max_string: int, m
         if not selection.complete:
             notes.append(_budget_note(selection, returned))
 
+        if partial:
+            notes.append(partial)
+
         if dropped:
             notes.append(f'{dropped} rows dropped to fit the {max_result_bytes} byte limit; '
                          'request fewer fields or a lower limit')
@@ -431,7 +438,7 @@ def render(selection: Selection, *, fields: list[str] | None, max_string: int, m
             'fields': columns,
             'rows': table[:returned],
             'returned': returned,
-            'complete': selection.complete,
+            'complete': selection.complete and not partial,
             'matched_scanned': selection.matched_scanned,
             'bytes_scanned': selection.bytes_scanned,
             'bytes_total': selection.bytes_total,

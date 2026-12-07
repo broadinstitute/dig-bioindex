@@ -172,3 +172,22 @@ def test_no_rows_selected():
 
     out = render(sel([]), fields=["a"], max_string=500, max_result_bytes=65536, meta={})
     assert out["fields"] == ["a"] and out["rows"] == [] and out["unknown_fields"] == ["a"]
+
+
+def test_a_partial_reason_makes_the_result_incomplete_and_says_why():
+    out = render(sel([{"a": 1}]), fields=None, max_string=500, max_result_bytes=65536, meta={},
+                 partial="2 data file(s) could not be read; the result is missing their records")
+    assert out["complete"] is False
+    assert out["note"] == "2 data file(s) could not be read; the result is missing their records"
+
+
+def test_a_partial_reason_follows_the_budget_note_and_counts_toward_the_cap():
+    rows = [{"s": "€" * 40} for _ in range(10)]
+    out = render(sel(rows, complete=False, ordered=True, scanned=50, total=100),
+                 fields=None, max_string=1000, max_result_bytes=1000, meta={}, partial="a file was missing")
+    kept = out["returned"]
+    assert 0 < kept < 10 and size(out) <= 1000
+    assert out["note"] == (f"top {kept} of the first 50% scanned; use export for the full result; "
+                           "a file was missing; "
+                           f"{10 - kept} rows dropped to fit the 1000 byte limit; "
+                           "request fewer fields or a lower limit")

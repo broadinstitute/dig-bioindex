@@ -127,6 +127,9 @@ class RecordReader:
         self.matched_bytes = 0
         self.filtered_count = 0
         self.restricted_count = 0
+        # the keys of sources that could not be read and were skipped: a query
+        # serves what it has, but anything that must be complete has to ask
+        self.missing_sources = []
         self.limit = None
         self._stop_condition = None
         self._source_index = start_source_index
@@ -242,8 +245,10 @@ class RecordReader:
             # handle database out of sync with S3
             except botocore.exceptions.ClientError:
                 logging.error('Failed to read key %s; some records missing', source.key)
+                self.missing_sources.append(source.key)
             except FileNotFoundError:
                 logging.error('Failed to read key %s; some records missing', source.key)
+                self.missing_sources.append(source.key)
 
     def _read_compressed(self, source):
         """
