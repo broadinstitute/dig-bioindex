@@ -36,8 +36,8 @@ def local(tmp_path):
 
 @pytest.fixture
 def s3():
-    # SigV4 is pinned because a default client signs presigned urls with the
-    # legacy scheme, which has no X-Amz-Expires to assert the ttl against
+    # signs like the store's own default client (SigV4), so the presigned url
+    # carries an X-Amz-Expires to assert the ttl against
     client = boto3.client(
         's3',
         region_name='us-east-1',
@@ -65,6 +65,54 @@ def test_exclusive_create_once(local):
 
     # the loser must not have disturbed the winner's claim
     assert local.read_json(KEY) == {'by': 'first'}
+
+
+def test_exclusive_create_leaves_no_temp_files_in_either_outcome(local, tmp_path):
+    assert local.create_json_exclusive(KEY, {'by': 'first'}) is True
+    assert [os.path.basename(f) for f in _files(tmp_path)] == ['spec.json']
+
+    assert local.create_json_exclusive(KEY, {'by': 'second'}) is False
+    assert [os.path.basename(f) for f in _files(tmp_path)] == ['spec.json']
+
+
+def test_exclusive_create_of_an_existing_key_leaves_its_content_untouched(local, tmp_path):
+    local.write_json(KEY, {'by': 'earlier', 'rows': [1, 2, 3]})
+    before = (tmp_path / 'store' / KEY).read_bytes()
+
+    assert local.create_json_exclusive(KEY, {'by': 'late'}) is False
+
+    assert (tmp_path / 'store' / KEY).read_bytes() == before
+
+
+def test_exclusive_create_never_shows_a_partial_claim(local, monkeypatch):
+    # the claim is linked into place already complete, so a reader that loses
+    # the race can never parse half of it
+    seen = []
+    real_link = os.link
+
+    def watching_link(src, dst):
+        with open(src, 'rb') as f:
+            seen.append((os.path.exists(dst), orjson.loads(f.read())))
+        real_link(src, dst)
+
+    monkeypatch.setattr(os, 'link', watching_link)
+
+    assert local.create_json_exclusive(KEY, {'by': 'first', 'rows': 3}) is True
+
+    assert seen == [(False, {'by': 'first', 'rows': 3})]
+
+
+def test_exclusive_create_failure_to_place_the_claim_propagates_and_cleans_up(local, tmp_path, monkeypatch):
+    def refuse(src, dst):
+        raise PermissionError('links not allowed here')
+
+    monkeypatch.setattr(os, 'link', refuse)
+
+    with pytest.raises(PermissionError):
+        local.create_json_exclusive(KEY, {'by': 'first'})
+
+    assert local.exists(KEY) is False
+    assert _files(tmp_path) == []
 
 
 def test_write_json_round_trips_and_replaces(local):
@@ -281,14 +329,14 @@ def test_local_key_from_uri_keeps_dot_dot_prefixed_names(local, tmp_path):
     assert local.key_from_uri(str(tmp_path / 'store' / '..data' / 'x')) == '..data/x'
 
 
-def test_local_exclusive_create_removes_a_claim_whose_content_never_landed(local, tmp_path, monkeypatch):
-    # a claim file that exists but is empty would block every retry forever
-    monkeypatch.setattr(export_store.orjson, 'dumps', MagicMock(side_effect=TypeError('not json')))
-
+def test_local_exclusive_create_of_unserialisable_content_claims_nothing(local, tmp_path):
+    # an empty claim file would block every retry forever; the content is
+    # serialised before anything touches the store
     with pytest.raises(TypeError):
         local.create_json_exclusive(KEY, object())
 
     assert local.exists(KEY) is False
+    assert _files(tmp_path) == []
 
 
 # --- s3 store --------------------------------------------------------------
@@ -465,7 +513,7 @@ def test_s3_writer_uploads_on_close(s3, tmp_path, monkeypatch):
     def fake_upload(**kwargs):
         # the file must be complete, and still there, at the moment of upload
         with open(kwargs['Filename'], 'rb') as f:
-            uploaded.append((kwargs['Bucket'], kwargs['Key'], f.read()))
+            uploaded.append((kwargs['Bucket'], kwargs['Key'], f.read(), kwargs.get('ExtraArgs')))
 
     client.upload_file = MagicMock(side_effect=fake_upload)
 
@@ -475,8 +523,30 @@ def test_s3_writer_uploads_on_close(s3, tmp_path, monkeypatch):
         client.upload_file.assert_not_called()
 
     client.upload_file.assert_called_once()
-    assert uploaded == [('the-bucket', DATA_KEY, b'all the rows')]
+    assert uploaded == [('the-bucket', DATA_KEY, b'all the rows', {'ContentType': 'application/gzip'})]
     assert _files(tmp_path) == []
+
+
+def test_s3_gz_upload_is_not_marked_content_encoding_gzip(s3):
+    # ContentEncoding would make a browser decompress the download on the way in,
+    # handing the user the jsonl instead of the .gz they asked for
+    store, _, client = s3
+    client.upload_file = MagicMock()
+
+    with store.open_writer(DATA_KEY) as f:
+        f.write(b'rows')
+
+    assert 'ContentEncoding' not in client.upload_file.call_args.kwargs['ExtraArgs']
+
+
+def test_s3_upload_of_a_non_gz_key_sets_no_content_type(s3):
+    store, _, client = s3
+    client.upload_file = MagicMock()
+
+    with store.open_writer('exports/portal/abc123/notes.txt') as f:
+        f.write(b'rows')
+
+    assert client.upload_file.call_args.kwargs.get('ExtraArgs') is None
 
 
 def test_s3_writer_uploads_on_plain_close(s3):
@@ -579,8 +649,23 @@ def test_s3_default_client_is_built_when_none_is_given(monkeypatch):
 
     store = S3ExportStore('the-bucket')
 
-    assert built == [(('s3',), {})]
+    assert [args for args, _ in built] == [('s3',)]
+    assert built[0][1]['config'].signature_version == 's3v4'
     assert store._client == 'a-client'
+
+
+def test_s3_default_client_signs_with_sigv4(monkeypatch):
+    # a default client mints legacy SigV2 presigned urls, which S3 refuses for
+    # SSE-KMS objects and newer regions; nothing here touches the network
+    monkeypatch.setenv('AWS_DEFAULT_REGION', 'us-east-1')
+    monkeypatch.setenv('AWS_ACCESS_KEY_ID', 'testing')
+    monkeypatch.setenv('AWS_SECRET_ACCESS_KEY', 'testing')
+
+    store = S3ExportStore('the-bucket')
+    url, _ = store.signed_url(DATA_KEY, 900)
+
+    assert store._client.meta.config.signature_version == 's3v4'
+    assert parse_qs(urlparse(url).query)['X-Amz-Expires'] == ['900']
 
 
 # --- protocol and factory --------------------------------------------------

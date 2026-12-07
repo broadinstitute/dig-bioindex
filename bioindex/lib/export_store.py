@@ -15,6 +15,7 @@ import tempfile
 from typing import BinaryIO, Callable, Protocol, runtime_checkable
 
 import boto3
+import botocore.config
 import botocore.exceptions
 import orjson
 
@@ -146,29 +147,29 @@ class LocalExportStore:
 
     def create_json_exclusive(self, key, obj):
         path = self._path(key)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        data = orjson.dumps(obj)
+        # os.link publishes the finished file and refuses an existing name, so
+        # the claim is exclusive and no reader ever sees half of it
+        writer = self._writer(path, os.link)
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            with writer as f:
+                f.write(data)
         except FileExistsError:
             return False
-        try:
-            with os.fdopen(fd, 'wb') as f:
-                f.write(orjson.dumps(obj))
-        except BaseException:
-            # a claim whose content never landed would block every retry
-            path.unlink(missing_ok=True)
-            raise
         return True
 
     def delete(self, key):
         self._path(key).unlink(missing_ok=True)
 
     def open_writer(self, key):
-        path = self._path(key)
+        return self._writer(self._path(key), os.replace)
+
+    @staticmethod
+    def _writer(path, place):
         path.parent.mkdir(parents=True, exist_ok=True)
-        # the temp file lives beside its destination so the replace never
+        # the temp file lives beside its destination so placing it never
         # crosses a filesystem and stays atomic
-        return _PublishingWriter(str(path.parent), lambda tmp: os.replace(tmp, path))
+        return _PublishingWriter(str(path.parent), lambda tmp: place(tmp, path))
 
     def size(self, key):
         return self._path(key).stat().st_size
@@ -197,7 +198,10 @@ class S3ExportStore:
 
     def __init__(self, bucket: str, client=None):
         self._bucket = bucket
-        self._client = client if client is not None else boto3.client('s3')
+        # SigV4 is pinned because a default client signs presigned urls with the
+        # legacy scheme, which S3 refuses for SSE-KMS objects and newer regions
+        self._client = client if client is not None else boto3.client(
+            's3', config=botocore.config.Config(signature_version='s3v4'))
 
     def exists(self, key):
         try:
@@ -241,8 +245,11 @@ class S3ExportStore:
         self._client.delete_object(Bucket=self._bucket, Key=key)
 
     def open_writer(self, key):
+        # gzip as the type but not as an encoding: ContentEncoding would have a
+        # browser decompress the download into the jsonl instead of the .gz
+        extra = {'ContentType': 'application/gzip'} if key.endswith('.gz') else None
         return _PublishingWriter(None, lambda tmp: self._client.upload_file(
-            Filename=tmp, Bucket=self._bucket, Key=key))
+            Filename=tmp, Bucket=self._bucket, Key=key, ExtraArgs=extra))
 
     def size(self, key):
         try:
