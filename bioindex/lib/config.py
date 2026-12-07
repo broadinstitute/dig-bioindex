@@ -9,6 +9,26 @@ from .locus import RegionLocus
 from .utils import read_gff
 
 
+_TRUE_WORDS = {'true', 'yes', '1', 'on'}
+_FALSE_WORDS = {'false', 'no', '0', 'off'}
+
+
+def parse_bool(key, val):
+    """
+    Read an opt-in flag. A flag that is not clearly true or false is an error,
+    because silently treating a typo as off would hide a disabled endpoint.
+    """
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        word = val.strip().lower()
+        if word in _TRUE_WORDS:
+            return True
+        if word in _FALSE_WORDS:
+            return False
+    raise ValueError(f"{key} must be true or false, got {val!r}")
+
+
 def config_var(type=str, default=None):
     """
     Wrap a property that returns a string so that it reads from
@@ -20,16 +40,31 @@ def config_var(type=str, default=None):
             val = (self._overrides if self._overrides is not None else os.environ).get(key, default)
 
             # cast to the appropriate type; a setting read from yaml rather
-            # than the environment may already be a list
+            # than the environment may already be a list or a bool
             if type == list:
                 if not val:
                     return []
                 return val.split(',') if isinstance(val, str) else list(val)
+            elif type == bool:
+                return parse_bool(key, val)
             else:
                 return val and type(val)
 
         return wrapper
     return decorator
+
+
+def common_setting(configs, attr):
+    """
+    Return a setting that must be identical across every portal served by
+    one process, so a per-portal value cannot silently diverge.
+    """
+    values = [getattr(c, attr) for c in configs]
+    if not values:
+        return None
+    if any(v != values[0] for v in values[1:]):
+        raise RuntimeError(f"{attr} differs between portals; set it once in envs/<env>.yaml")
+    return values[0]
 
 
 class Config:
@@ -55,6 +90,13 @@ class Config:
         except AssertionError as ex:
             logging.error(ex)
             sys.exit(-1)
+
+        # read the opt-in flags eagerly so a malformed value fails at startup
+        self._validate_flags()
+
+    def _validate_flags(self):
+        self.mcp_enabled
+        self.exports_enabled
 
     @classmethod
     def from_dict(cls, env):
@@ -249,3 +291,43 @@ class Config:
     @config_var(type=list)
     def compressed_indices(self):
         return 'BIOINDEX_COMPRESSED_INDICES'
+
+    @property
+    @config_var(default=False, type=bool)
+    def mcp_enabled(self):
+        return 'BIOINDEX_MCP_ENABLED'
+
+    @property
+    @config_var(default=False, type=bool)
+    def exports_enabled(self):
+        return 'BIOINDEX_EXPORTS_ENABLED'
+
+    @property
+    @config_var(default=50 * 1024 * 1024, type=int)
+    def mcp_scan_bytes(self):
+        return 'BIOINDEX_MCP_SCAN_BYTES'
+
+    @property
+    @config_var(default=20, type=float)
+    def mcp_scan_seconds(self):
+        return 'BIOINDEX_MCP_SCAN_SECONDS'
+
+    @property
+    @config_var(default=500, type=int)
+    def mcp_max_string(self):
+        return 'BIOINDEX_MCP_MAX_STRING'
+
+    @property
+    @config_var(default=64 * 1024, type=int)
+    def mcp_max_result_bytes(self):
+        return 'BIOINDEX_MCP_MAX_RESULT_BYTES'
+
+    @property
+    @config_var(default=2, type=int)
+    def mcp_concurrency(self):
+        return 'BIOINDEX_MCP_CONCURRENCY'
+
+    @property
+    @config_var(default=5, type=float)
+    def mcp_busy_wait_seconds(self):
+        return 'BIOINDEX_MCP_BUSY_WAIT_SECONDS'
