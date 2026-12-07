@@ -14,8 +14,11 @@ record filter.
 import contextlib
 import types
 
-from . import aws, index, query
+from . import aws, index, query, shape
 from .auth import restricted_keywords
+
+# What one query may ask for in a single call; export is how an agent gets more.
+MAX_LIMIT = 500
 
 
 class ToolInputError(ValueError):
@@ -170,3 +173,58 @@ def lookup_rsid(ctx, rsid):
         raise ToolInputError(f"unknown rsID '{rsid}'")
 
     return {"rsid": rsid, "variant": variant}
+
+
+def _close(reader):
+    """
+    Close the reader's record generator, if it has one. Stopping early leaves
+    it suspended, holding a bgzip subprocess or an S3 stream open until the
+    garbage collector gets to it.
+    """
+    close = getattr(reader.records, "close", None)
+
+    if close is not None:
+        close()
+
+
+def query_index(ctx, index, keys, fields=None, where=None, order_by=None, limit=50):
+    """
+    Up to `limit` of an index's records for `keys`, filtered by `where` and
+    best first under `order_by`, rendered compactly. A read that has to go
+    through every record is cut off by the scan budget, and the result then
+    says it is the best of the start of the data only.
+    """
+    # everything the caller can get wrong without a database read comes first,
+    # so a bad request costs nothing
+    if not 1 <= limit <= MAX_LIMIT:
+        raise ToolInputError(f"limit must be between 1 and {MAX_LIMIT}")
+
+    found = resolve_index(ctx, index, len(keys))
+
+    with _input_errors():
+        shape.compile_where(where)
+
+    restricted = anonymous_restrictions(ctx)
+
+    with _input_errors():
+        reader = query.fetch(ctx.config, ctx.engine, found, keys, restricted=restricted)
+
+    budget = shape.Budget(ctx.config.mcp_scan_bytes, ctx.config.mcp_scan_seconds)
+
+    try:
+        # only the shape errors are the caller's: a ValueError raised while
+        # reading is bad stored data, as it is in count
+        try:
+            selection = shape.select(reader, where=where, order_by=order_by, limit=limit, budget=budget)
+        except shape.ShapeError as e:
+            raise ToolInputError(str(e)) from e
+    finally:
+        _close(reader)
+
+    return shape.render(
+        selection,
+        fields=fields,
+        max_string=ctx.config.mcp_max_string,
+        max_result_bytes=ctx.config.mcp_max_result_bytes,
+        meta={"index": index, "keys": keys},
+    )
