@@ -1,0 +1,361 @@
+"""
+The MCP endpoint end to end: JSON-RPC over the real app, through the portal
+middleware, gzip and CORS, with the tool functions underneath stubbed out.
+"""
+import datetime
+import decimal
+import json
+import logging
+import threading
+from unittest.mock import MagicMock
+
+import pytest
+
+import bioindex.api.mcp as mcp_api
+import bioindex.server as server
+from bioindex.lib import agent_tools
+from bioindex.log_config import JsonFormatter
+
+from .helpers import HOST, app_client, rpc, stub_ctx
+
+CORE_TOOLS = {"list_indexes", "describe_index", "match_keys", "count", "query", "lookup_rsid"}
+METADATA_TOOLS = {"find_phenotypes", "list_datasets"}
+
+
+@pytest.fixture
+def client(monkeypatch):
+    with app_client([stub_ctx("a"), stub_ctx("off", mcp_enabled=False)], monkeypatch) as c:
+        yield c
+
+
+def _call(client, name, arguments, portal="a"):
+    status, body = rpc(client, portal, "tools/call", {"name": name, "arguments": arguments})
+    assert status == 200, body
+    return body["result"]
+
+
+def _text(result):
+    return result["content"][0]["text"]
+
+
+def _tool_records(caplog):
+    return [r for r in caplog.records if r.name == "bioindex.mcp"]
+
+
+# --- tools/list --------------------------------------------------------------
+
+def test_tools_list_without_initialize(client):
+    status, body = rpc(client, "a", "tools/list")
+    names = {t["name"] for t in body["result"]["tools"]}
+    assert status == 200 and CORE_TOOLS <= names
+    assert "find_phenotypes" not in names            # stub ctx has no metadata schema
+
+
+def test_a_portal_with_metadata_gets_the_phenotype_and_dataset_tools(monkeypatch):
+    with app_client([stub_ctx("meta", portal=MagicMock(name="portal_engine"))], monkeypatch) as c:
+        names = {t["name"] for t in rpc(c, "meta", "tools/list")[1]["result"]["tools"]}
+
+    assert CORE_TOOLS | METADATA_TOOLS == names
+
+
+def test_a_non_localhost_host_is_served(client):
+    # the SDK's DNS-rebinding guard, left on, answers 421 to any Host but localhost
+    status, _ = rpc(client, "a", "tools/list", headers={"Host": HOST})
+    assert status == 200
+
+
+def test_query_input_schema_is_typed(client):
+    tools = {t["name"]: t for t in rpc(client, "a", "tools/list")[1]["result"]["tools"]}
+    props = tools["query"]["inputSchema"]["properties"]
+    assert set(props) >= {"index", "keys", "fields", "where", "order_by", "limit"}
+
+
+def test_results_are_text_only(client):
+    # the JSON text is the whole result; an outputSchema would make the SDK
+    # send it twice, once more as structuredContent
+    tools = rpc(client, "a", "tools/list")[1]["result"]["tools"]
+    assert all("outputSchema" not in t for t in tools)
+
+
+def test_a_large_response_is_gzipped(client):
+    response = client.post(
+        "/a/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        headers={"Accept": "application/json, text/event-stream", "Host": HOST, "Accept-Encoding": "gzip"},
+    )
+    assert response.status_code == 200
+    assert response.headers.get("content-encoding") == "gzip"
+
+
+# --- tools/call ----------------------------------------------------------------
+
+def test_call_returns_compact_json(client, monkeypatch):
+    monkeypatch.setattr(agent_tools, "list_indexes", lambda ctx: {"indexes": []})
+    body = rpc(client, "a", "tools/call", {"name": "list_indexes", "arguments": {}})[1]
+    assert body["result"]["content"][0]["text"] == '{"indexes":[]}' and body["result"]["isError"] is False
+    assert "structuredContent" not in body["result"]
+
+
+def test_each_tool_is_called_with_its_own_portal(monkeypatch):
+    seen = []
+    monkeypatch.setattr(agent_tools, "list_indexes", lambda ctx: seen.append(ctx.name) or {})
+
+    with app_client([stub_ctx("a"), stub_ctx("b")], monkeypatch) as c:
+        _call(c, "list_indexes", {}, portal="b")
+        _call(c, "list_indexes", {}, portal="a")
+
+    assert seen == ["b", "a"]
+
+
+def test_query_passes_its_arguments_as_plain_values(client, monkeypatch):
+    seen = {}
+
+    def query_index(ctx, index, keys, **kwargs):
+        seen.update(ctx=ctx.name, index=index, keys=keys, **kwargs)
+        return {"rows": [], "returned": 0}
+
+    monkeypatch.setattr(agent_tools, "query_index", query_index)
+    _call(client, "query", {
+        "index": "gene-finder",
+        "keys": ["T2D"],
+        "fields": ["gene", "pValue"],
+        "where": [{"field": "pValue", "op": "<", "value": 5e-8}, {"field": "gene", "op": "not_null"}],
+        "order_by": {"field": "pValue"},
+        "limit": 10,
+    })
+
+    # a clause that leaves out its value must reach the shaping layer without
+    # one, so that "<" with no value is refused there rather than compared to null
+    assert seen == {
+        "ctx": "a",
+        "index": "gene-finder",
+        "keys": ["T2D"],
+        "fields": ["gene", "pValue"],
+        "where": [{"field": "pValue", "op": "<", "value": 5e-8}, {"field": "gene", "op": "not_null"}],
+        "order_by": {"field": "pValue"},
+        "limit": 10,
+    }
+
+
+def test_query_defaults(client, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(agent_tools, "query_index", lambda ctx, index, keys, **kw: seen.update(kw) or {})
+    _call(client, "query", {"index": "gene-finder", "keys": ["T2D"]})
+    assert seen == {"fields": None, "where": None, "order_by": None, "limit": 50}
+
+
+@pytest.mark.parametrize("arguments", [
+    {"order_by": {"field": "pValue", "direction": "desc"}},
+    {"where": [{"field": "pValue", "op": "<", "value": 1, "operator": "<"}]},
+    {"where": [{"field": "pValue", "op": "~", "value": 1}]},
+    {"limit": "ten"},
+    {"limit": 1.5},
+    {"limit": 0},
+])
+def test_malformed_query_arguments_are_refused_before_any_read(client, monkeypatch, arguments):
+    called = []
+    monkeypatch.setattr(agent_tools, "query_index", lambda *a, **k: called.append(1) or {})
+
+    result = _call(client, "query", {"index": "gene-finder", "keys": ["T2D"], **arguments})
+
+    assert result["isError"] is True
+    assert not called
+
+
+@pytest.mark.parametrize("limit", ["ten", 0])
+def test_malformed_match_limit_is_refused_before_any_read(client, monkeypatch, limit):
+    called = []
+    monkeypatch.setattr(agent_tools, "match_keys", lambda *a, **k: called.append(1) or {})
+
+    result = _call(client, "match_keys", {"index": "gene-finder", "keys": ["T"], "limit": limit})
+
+    assert result["isError"] is True
+    assert not called
+
+
+def test_decimals_are_written_as_json_numbers(client, monkeypatch):
+    # DynamoDB hands back numbers as Decimal
+    monkeypatch.setattr(agent_tools, "lookup_rsid",
+                        lambda ctx, rsid: {"rsid": rsid, "n": decimal.Decimal("3"), "p": decimal.Decimal("0.5")})
+    assert _text(_call(client, "lookup_rsid", {"rsid": "rs1"})) == '{"rsid":"rs1","n":3,"p":0.5}'
+
+
+def test_an_unencodable_result_is_an_error_not_a_guess(client, monkeypatch):
+    monkeypatch.setattr(agent_tools, "lookup_rsid", lambda ctx, rsid: {"rsid": object()})
+    result = _call(client, "lookup_rsid", {"rsid": "rs1"})
+    assert result["isError"] is True and "object at" not in _text(result)
+
+
+def test_metadata_tools_reach_their_functions(monkeypatch):
+    seen = []
+    monkeypatch.setattr(agent_tools, "find_phenotypes",
+                        lambda ctx, text=None, group=None: seen.append((text, group)) or {"phenotypes": []})
+    monkeypatch.setattr(agent_tools, "list_datasets",
+                        lambda ctx, group=None: {"datasets": [{"added": datetime.date(2024, 5, 1)}]})
+
+    with app_client([stub_ctx("meta", portal=MagicMock(name="portal_engine"))], monkeypatch) as c:
+        _call(c, "find_phenotypes", {"text": "glucose", "group": "md"}, portal="meta")
+        datasets = _call(c, "list_datasets", {}, portal="meta")
+
+    assert seen == [("glucose", "md")]
+    assert _text(datasets) == '{"datasets":[{"added":"2024-05-01"}]}'
+
+
+# --- failures ----------------------------------------------------------------
+
+def test_input_error_reaches_the_agent(client, monkeypatch):
+    def bad(ctx, *a, **k): raise agent_tools.ToolInputError("unknown index 'x'; call list_indexes")
+    monkeypatch.setattr(agent_tools, "query_index", bad)
+    body = rpc(client, "a", "tools/call", {"name": "query", "arguments": {"index": "x", "keys": ["T2D"]}})[1]
+    assert body["result"]["isError"] and "unknown index 'x'" in body["result"]["content"][0]["text"]
+
+
+def test_unexpected_error_is_masked_and_logged(client, monkeypatch, caplog):
+    def boom(ctx, *a, **k):
+        raise RuntimeError("secret")
+
+    monkeypatch.setattr(agent_tools, "query_index", boom)
+    caplog.set_level(logging.INFO)
+
+    result = _call(client, "query", {"index": "gene-finder", "keys": ["T2D"]})
+
+    assert result["isError"] is True and "secret" not in _text(result)
+
+    errors = [r for r in _tool_records(caplog) if r.outcome == "error"]
+    assert len(errors) == 1
+    assert errors[0].tool == "query" and errors[0].exc_info is not None
+
+
+def test_portal_without_opt_in_is_404(client):
+    status, body = rpc(client, "off", "tools/list")
+    assert status == 404
+    assert body == {"detail": "MCP is not enabled for portal 'off'"}
+
+
+async def test_dispatcher_without_a_portal_is_404():
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/mcp", "headers": [], "query_string": b""}
+    await mcp_api.McpDispatcher()(scope, receive, send)
+
+    assert sent[0]["status"] == 404
+    assert json.loads(sent[1]["body"]) == {"detail": "MCP is not enabled here"}
+
+
+def test_busy_when_gate_exhausted(monkeypatch, caplog):
+    gate = threading.BoundedSemaphore(2)
+    gate.acquire()
+    gate.acquire()
+
+    real = mcp_api.build_portal_server
+    monkeypatch.setattr(mcp_api, "build_portal_server",
+                        lambda ctx, **kw: real(ctx, **{**kw, "gate": gate, "busy_wait": 0}))
+    called = []
+    monkeypatch.setattr(agent_tools, "list_indexes", lambda ctx: called.append(1) or {})
+    caplog.set_level(logging.INFO)
+
+    with app_client([stub_ctx("a")], monkeypatch) as c:
+        result = _call(c, "list_indexes", {})
+
+    assert result["isError"] and "bioindex is busy" in _text(result)
+    assert not called
+    assert [r.outcome for r in _tool_records(caplog)] == ["busy"]
+
+
+def test_gate_is_released_whatever_the_outcome(monkeypatch):
+    def bad(ctx, *a, **k): raise agent_tools.ToolInputError("no")
+    def boom(ctx, *a, **k): raise RuntimeError("boom")
+
+    monkeypatch.setattr(agent_tools, "query_index", bad)
+    monkeypatch.setattr(agent_tools, "count", boom)
+    monkeypatch.setattr(agent_tools, "list_indexes", lambda ctx: {"indexes": []})
+
+    # one slot and no wait: a slot leaked by any call makes the next one busy
+    with app_client([stub_ctx("a", mcp_concurrency=1, mcp_busy_wait_seconds=0)], monkeypatch) as c:
+        assert _call(c, "query", {"index": "i", "keys": ["k"]})["isError"]
+        assert _call(c, "count", {"index": "i", "keys": ["k"]})["isError"]
+        assert not _call(c, "list_indexes", {})["isError"]
+        assert not _call(c, "list_indexes", {})["isError"]
+
+
+# --- startup -----------------------------------------------------------------
+
+def test_concurrency_below_one_fails_startup(monkeypatch):
+    with pytest.raises(RuntimeError, match="BIOINDEX_MCP_CONCURRENCY must be at least 1"):
+        with app_client([stub_ctx("a", mcp_concurrency=0)], monkeypatch):
+            pass
+
+
+def test_portals_disagreeing_on_a_process_setting_fail_startup(monkeypatch):
+    with pytest.raises(RuntimeError, match="mcp_concurrency differs"):
+        with app_client([stub_ctx("a"), stub_ctx("b", mcp_concurrency=3)], monkeypatch):
+            pass
+
+
+def test_no_opt_in_builds_nothing():
+    # not even the gate, so a bad MCP setting cannot stop a portal that never asked for MCP
+    assert mcp_api.build_mcp_apps([stub_ctx("off", mcp_enabled=False, mcp_concurrency=0)]) == {}
+
+
+def test_apps_are_dropped_on_shutdown(monkeypatch):
+    with app_client([stub_ctx("a")], monkeypatch):
+        assert set(server.mcp_dispatcher.apps) == {"a"}
+
+    assert server.mcp_dispatcher.apps == {}
+
+
+# --- logging -----------------------------------------------------------------
+
+def test_tool_call_is_logged(client, monkeypatch, caplog):
+    monkeypatch.setattr(agent_tools, "list_indexes", lambda ctx: {"indexes": []})
+    caplog.set_level(logging.INFO)
+
+    _call(client, "list_indexes", {})
+
+    records = _tool_records(caplog)
+    assert len(records) == 1
+    assert (records[0].tool, records[0].portal, records[0].outcome) == ("list_indexes", "a", "ok")
+    assert records[0].levelno == logging.INFO
+
+
+def test_query_log_carries_index_keys_rows_and_bytes_but_not_where(client, monkeypatch, caplog):
+    monkeypatch.setattr(agent_tools, "query_index",
+                        lambda ctx, index, keys, **kw: {"rows": [], "returned": 7, "bytes_scanned": 1234})
+    caplog.set_level(logging.INFO)
+
+    _call(client, "query", {"index": "gene-finder", "keys": ["T2D"],
+                            "where": [{"field": "gene", "op": "=", "value": "SECRETGENE"}]})
+
+    [record] = _tool_records(caplog)
+    assert (record.index, record.keys, record.rows, record.bytes_scanned) == ("gene-finder", ["T2D"], 7, 1234)
+    assert record.outcome == "ok" and isinstance(record.latency_ms, (int, float))
+    assert not hasattr(record, "where")
+    assert "SECRETGENE" not in JsonFormatter().format(record)
+
+
+def test_input_error_is_logged_as_such(client, monkeypatch, caplog):
+    def bad(ctx, *a, **k): raise agent_tools.ToolInputError("unknown rsID 'rs0'")
+    monkeypatch.setattr(agent_tools, "lookup_rsid", bad)
+    caplog.set_level(logging.INFO)
+
+    _call(client, "lookup_rsid", {"rsid": "rs0"})
+
+    [record] = _tool_records(caplog)
+    assert record.outcome == "input_error" and record.levelno == logging.INFO
+
+
+def test_json_log_includes_tool_fields():
+    record = logging.LogRecord(name="bioindex.mcp", level=logging.INFO, pathname=__file__,
+                               lineno=1, msg="tool", args=(), exc_info=None)
+    record.tool = "query"
+    record.outcome = "ok"
+
+    payload = json.loads(JsonFormatter().format(record))
+
+    assert payload["tool"] == "query" and payload["outcome"] == "ok"

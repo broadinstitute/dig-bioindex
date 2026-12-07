@@ -4,8 +4,8 @@ import time
 
 # Fields the access middleware attaches to its records. It sets every one of
 # them on every request, so a null here means "nothing applied" - no portal
-# resolved, no route matched - and not "not recorded". Anything else the app
-# logs carries none of them.
+# resolved, no route matched - and not "not recorded". Of the rest of what the
+# app logs, only the MCP tool lines carry any of them (portal, latency_ms).
 ACCESS_FIELDS = (
     'portal',
     'request_id',
@@ -19,6 +19,18 @@ ACCESS_FIELDS = (
     'worker_pid',
     'client_ip',
     'user_agent',
+)
+
+# Fields of the one line bioindex.mcp writes per tool call, alongside the
+# portal and latency_ms above. A field a call has nothing for is left out.
+TOOL_FIELDS = (
+    'tool',
+    'index',
+    'keys',
+    'outcome',
+    'rows',
+    'bytes_scanned',
+    'export_id',
 )
 
 
@@ -39,7 +51,7 @@ class JsonFormatter(logging.Formatter):
             'msg': record.getMessage(),
         }
 
-        for field in ACCESS_FIELDS:
+        for field in ACCESS_FIELDS + TOOL_FIELDS:
             if hasattr(record, field):
                 payload[field] = getattr(record, field)
 

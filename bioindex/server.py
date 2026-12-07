@@ -11,6 +11,7 @@ from .api import enrichr
 from .api import health
 from .api import portal
 from .api import raw
+from .api.mcp import McpDispatcher, build_mcp_apps
 from .lib import config
 from .lib.portal_loader import build_portal_context, build_portal_contexts
 from .lib.portal_registry import get_registry, init_registry
@@ -20,6 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.routing import Route
 
 pymysql.install_as_MySQLdb()
 
@@ -67,15 +69,33 @@ def _configure_thread_pool():
     logging.info('Thread pool sized to %d', threads)
 
 
+# the MCP apps exist only once the registry does, so the route is fixed here
+# and the lifespan fills in what it dispatches to
+mcp_dispatcher = McpDispatcher()
+
+
 @contextlib.asynccontextmanager
 async def lifespan(app):
     """
-    Build the portal registry before serving, and drop the connection
-    pools on the way out.
+    Build the portal registry, and the MCP servers of the portals that opted
+    in, before serving; stop the MCP servers and drop the connection pools on
+    the way out. A bad MCP setting fails startup rather than the first call.
     """
     _init_registry_from_env()
     _configure_thread_pool()
-    yield
+
+    mcp_apps = build_mcp_apps(get_registry())
+
+    # an MCP app serves nothing until its session manager is running
+    async with contextlib.AsyncExitStack() as stack:
+        for mcp_server, _ in mcp_apps.values():
+            await stack.enter_async_context(mcp_server.session_manager.run())
+
+        mcp_dispatcher.apps = {name: http_app for name, (_, http_app) in mcp_apps.items()}
+        try:
+            yield
+        finally:
+            mcp_dispatcher.apps = {}
 
     for ctx in get_registry():
         ctx.engine.dispose()
@@ -110,6 +130,10 @@ app.include_router(enrichr.router, prefix='/api/enrichr', tags=['enrichr'])
 
 # load balancer probes; not portal-scoped
 app.include_router(health.router, tags=['health'])
+
+# /<portal>/mcp. The dispatcher is a plain ASGI app, so the route hands it the
+# request as it is, and the MCP app sees the /mcp path it expects.
+app.router.routes.append(Route('/mcp', endpoint=mcp_dispatcher, methods=['GET', 'POST', 'DELETE']))
 
 # enable cross-origin resource sharing
 app.add_middleware(
