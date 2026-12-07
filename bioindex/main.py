@@ -18,6 +18,7 @@ import sqlalchemy
 import uvicorn
 
 from .lib import config, aws
+from .lib import exports
 from .lib import index
 from .lib import migrate
 from .lib import ql
@@ -37,9 +38,10 @@ def cli(ctx, env_file):
         logging.info('Loading %s environment variables...', env_file)
         dotenv.load_dotenv(env_file)
 
-    # load the configuration into the click object; the server is the
-    # exception, as it builds a Config per portal it serves
-    ctx.obj = None if ctx.invoked_subcommand == 'serve' else config.Config()
+    # load the configuration into the click object; the server and an export
+    # job are the exceptions: the server builds a Config per portal it serves,
+    # and a job cannot know which portal's it needs until it has read its spec
+    ctx.obj = None if ctx.invoked_subcommand in ('serve', 'export') else config.Config()
 
 
 def _maybe_dev_signing_key(dev):
@@ -102,6 +104,17 @@ def cli_serve(port, workers, limit_concurrency, dev):
         options['limit_concurrency'] = limit_concurrency
 
     uvicorn.run('bioindex.server:app', **options)
+
+
+@click.command(name='export')
+@click.option('--spec', 'spec_uri', required=True,
+              help="Where the export's spec file is in the export store; export runners pass it.")
+def cli_export(spec_uri):
+    """
+    Run one export: what every export runner starts. Its exit code is the
+    job's own, which is all the runner can tell of how it went.
+    """
+    sys.exit(exports.run_export_job(spec_uri))
 
 
 @click.command(name='create')
@@ -594,6 +607,7 @@ def cli_build_schema(cfg, save, out, indexes):
 
 # initialize the cli
 cli.add_command(cli_serve)
+cli.add_command(cli_export)
 cli.add_command(cli_create)
 cli.add_command(cli_swap)
 cli.add_command(cli_list)

@@ -5,10 +5,17 @@ An export is named by everything that determines its bytes, so every web task,
 and every repeat of a request, finds the same objects in the store. Creating
 the spec exclusively is the claim: of all the requests that find no export, it
 lets exactly one submit the job, and the rest follow that job.
+
+The job is `bioindex export --spec <uri>`, run by the runner in a process of its
+own. It takes its work from the spec file the claim left in the store, and
+writes nothing outside that export's directory.
 """
 import dataclasses
+import datetime
+import gzip
 import hashlib
 import logging
+import os
 import re
 import time
 from types import SimpleNamespace
@@ -17,12 +24,14 @@ from typing import Callable
 import orjson
 
 from . import query, shape
-from .agent_tools import ToolInputError, _close, _input_errors, _load_indexes, resolve_index
-from .config import common_setting
+from .agent_tools import (ToolInputError, _close, _input_errors, _load_indexes, anonymous_restrictions,
+                          resolve_index)
+from .config import Config, common_setting
 from .export_budget import ExportBudget, make_budget
 from .export_runner import ExportRunner, make_runner
 from .export_store import ExportStore, make_store
 from .generation import index_generation
+from .portal_loader import build_portal_context, load_portal_dicts
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +60,18 @@ CLAIM_IN_FLIGHT = "another request is starting this export; retry shortly"
 JOB_FAILED = "export failed"
 JOB_LEFT_NO_RESULT = "the export job finished without a result; request it again"
 NEVER_STARTED = "the export was never started; request it again"
+INDEX_REBUILT = "index was rebuilt; request the export again"
+
+# What the job's process exits with, which is all a runner can tell of it. A
+# refusal is the job declining to run, not failing, and a retry would only
+# decline again.
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_REFUSED = 2
+EXIT_REBUILT = 3
+
+# how many rows the manifest shows an agent before it decides to download
+PREVIEW_ROWS = 5
 
 # an id from a caller becomes part of a store key, so it must be exactly the
 # shape export_id makes and can never carry a '/' or '..'
@@ -459,18 +480,28 @@ def _failed(export_id, reason):
     return {'export_id': export_id, 'status': 'failed', 'reason': reason}
 
 
-def build_export_service(contexts) -> ExportService | None:
+def export_settings(configs) -> SimpleNamespace | None:
     """
-    The one export service a process's portals share, or None when none of
-    them exports. Settings are read only from the portals that export, so one
-    that does not cannot hold up startup with a value of its own.
+    The export settings the portals that export agree on, or None when none of
+    them exports. Settings are read only from those portals, so one that does
+    not cannot hold up startup with a value of its own.
     """
-    enabled = [ctx for ctx in contexts if ctx.config.exports_enabled]
+    enabled = [config for config in configs if config.exports_enabled]
     if not enabled:
         return None
 
-    configs = [ctx.config for ctx in enabled]
-    settings = SimpleNamespace(**{attr: common_setting(configs, attr) for attr in _SETTINGS})
+    return SimpleNamespace(**{attr: common_setting(enabled, attr) for attr in _SETTINGS})
+
+
+def build_export_service(contexts) -> ExportService | None:
+    """
+    The one export service a process's portals share, or None when none of
+    them exports.
+    """
+    enabled = [ctx for ctx in contexts if ctx.config.exports_enabled]
+    settings = export_settings(ctx.config for ctx in enabled)
+    if settings is None:
+        return None
 
     store = make_store(settings)
     if store is None:
@@ -487,3 +518,244 @@ def build_export_service(contexts) -> ExportService | None:
         settings.export_max_queued,
         settings.export_url_ttl,
     )
+
+
+# --- the job ------------------------------------------------------------------
+
+def _config_layout():
+    """
+    (config_dir, env) when the process is configured from a directory of
+    portals, as a deployed server is, and None when it is configured from its
+    own environment, as a local one is.
+    """
+    config_dir = os.environ.get('BIOINDEX_CONFIG_DIR')
+    env = os.environ.get('BIOINDEX_ENV')
+
+    return (config_dir, env) if config_dir and env else None
+
+
+def job_configs() -> list[Config]:
+    """
+    The configs of every portal the process could be asked to export, built
+    without connecting to any database: the job reads its settings from them
+    before it can know which portal's spec it was given.
+    """
+    layout = _config_layout()
+    if layout is None:
+        return [Config()]
+
+    return [Config.from_dict(portal['env']) for portal in load_portal_dicts(*layout)]
+
+
+def load_job_context(portal: str):
+    """
+    Connect to the one portal an export is for, configured the way the server
+    that claimed the export is.
+    """
+    layout = _config_layout()
+    if layout is None:
+        return build_portal_context(Config(), portal)
+
+    config_dir, env = layout
+    for entry in load_portal_dicts(config_dir, env):
+        if entry['name'] == portal:
+            return build_portal_context(Config.from_dict(entry['env']), portal)
+
+    raise RuntimeError(f"portal '{portal}' is not defined for env '{env}' in '{config_dir}'")
+
+
+def _open_reader(ctx, spec, found):
+    # exports are always anonymous: a file is shared by everyone who asks for
+    # the same export, so it can hold nothing a caller's identity would hide
+    restricted = anonymous_restrictions(ctx)
+
+    if spec.keys is None:
+        return query.fetch_all(ctx.config, found, restricted=restricted)
+
+    return query.fetch(ctx.config, ctx.engine, found, list(spec.keys), restricted=restricted)
+
+
+def _project(record: dict, fields: tuple[str, ...] | None) -> dict:
+    """
+    The requested fields of a record that has them, in the order asked for. A
+    field a record lacks is left out rather than written as null, which would
+    say something the data does not.
+    """
+    if fields is None:
+        return record
+
+    return {name: record[name] for name in fields if name in record}
+
+
+def run_export(spec: ExportSpec, ctx, store: ExportStore, prefix: str) -> dict:
+    """
+    Stream the export's records into its data object, then write its manifest
+    and return it. The manifest comes last, because it is what says the data
+    object is there: a reader that finds one finds the other.
+    """
+    keys = ExportKeys(prefix, spec.portal, spec.export_id)
+    data_key = keys.data(spec.index)
+
+    found = resolve_index(ctx, spec.index, spec.arity)
+    matches = shape.compile_where(None if spec.where is None else [dict(clause) for clause in spec.where])
+    reader = _open_reader(ctx, spec, found)
+
+    rows = 0
+    fields: dict[str, None] = {}  # an ordered set: the rows' fields, in the order first seen
+    preview = []
+
+    try:
+        # the writer publishes only if the block ends cleanly, so a failure
+        # partway leaves no object, not a short one that looks whole. mtime is
+        # pinned so a retry writes the same bytes as the attempt it replaces.
+        with (store.open_writer(data_key) as writer,
+              gzip.GzipFile(fileobj=writer, mode='wb', compresslevel=6, mtime=0) as out):
+            for record in reader.records:
+                if not matches(record):
+                    continue
+
+                row = _project(record, spec.fields)
+                out.write(orjson.dumps(row) + b'\n')
+
+                rows += 1
+                fields.update(dict.fromkeys(row))
+                if len(preview) < PREVIEW_ROWS:
+                    preview.append(row)
+    finally:
+        _close(reader)
+
+    max_string = ctx.config.mcp_max_string
+    manifest = {
+        'export_id': spec.export_id,
+        'status': 'ready',
+        'index': spec.index,
+        'keys': None if spec.keys is None else list(spec.keys),
+        'format': spec.format,
+        'rows': rows,
+        'bytes': store.size(data_key),
+        'fields': list(fields),
+        # an agent reads this, so a long value is cut; the data file is never cut
+        'preview': [{name: shape._clip(value, max_string) for name, value in row.items()} for row in preview],
+        'generation': spec.generation,
+        'created_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'data_key': data_key,
+    }
+    store.write_json(keys.manifest, manifest)
+
+    # a failure left by an earlier attempt, which Batch retries, is not this one's
+    store.delete(keys.error)
+
+    return manifest
+
+
+def _open_claim(spec_uri: str):
+    """
+    The settings, store, spec and keys of the export a job was started for, or
+    None, after logging why it must not run. Nothing is written on the way to
+    a None: until the spec is read and found where its own export lives, the
+    job does not know that anything it wrote would be in the right place.
+    """
+    try:
+        settings = export_settings(job_configs())
+        if settings is None:
+            log.error('exports are not enabled for any portal; not running %s', spec_uri)
+            return None
+
+        store = make_store(settings)
+        if store is None:
+            log.error('BIOINDEX_EXPORT_STORE is not set; not running %s', spec_uri)
+            return None
+
+        key = store.key_from_uri(spec_uri)
+        doc = store.read_json(key)
+    except (ValueError, RuntimeError) as e:
+        # which includes a spec file that is not json
+        log.error('cannot run %s: %s', spec_uri, e)
+        return None
+
+    if doc is None:
+        # the claim was dropped, so nobody is waiting on this export any more
+        log.error('no export spec at %s; its claim was dropped', spec_uri)
+        return None
+
+    try:
+        spec = ExportSpec.from_json(doc['spec'])
+    except (KeyError, TypeError, ValueError) as e:
+        log.error('%s is not an export spec: %r', spec_uri, e)
+        return None
+
+    # the portal and id in the spec name the directory the job writes to, so a
+    # spec filed anywhere but there is not the spec of this export
+    keys = ExportKeys(settings.export_prefix, spec.portal, spec.export_id)
+    if key != keys.spec:
+        log.error('%s holds the spec of export %s, which lives at %s; not running it',
+                  spec_uri, spec.export_id, keys.spec)
+        return None
+
+    return settings, store, spec, keys
+
+
+def _refusal(ctx, spec):
+    """
+    Why the job must not run this export, with the exit code that says so, or
+    None when it may.
+    """
+    if not ctx.config.exports_enabled:
+        return NOT_ENABLED, EXIT_REFUSED
+
+    if index_generation(ctx.engine, spec.index) != spec.generation:
+        return INDEX_REBUILT, EXIT_REBUILT
+
+    return None
+
+
+def _record_reason(store, keys, reason):
+    """
+    Leave the reason an export did not finish for the web side to read. The job
+    is on its way out with an exit code that already says it did not finish, so
+    a store that fails here is logged rather than raised over it.
+    """
+    try:
+        store.write_json(keys.error, {'reason': reason})
+    except Exception:
+        log.exception('could not record why export %s did not finish', keys.export_id)
+
+
+def run_export_job(spec_uri: str) -> int:
+    """
+    Run the export whose claim is at `spec_uri`, and return the process's exit
+    code: 0 for a published export, 1 for a failure, 2 for an export this job
+    must not run and 3 for one whose index was rebuilt since it was asked for.
+
+    A refusal writes its reason and drops the claim, because no retry could do
+    better. A failure writes only a reason that is safe to show, and keeps the
+    claim: the runner retries it, and the web side reads the reason once the
+    retries are spent.
+    """
+    claim = _open_claim(spec_uri)
+    if claim is None:
+        return EXIT_REFUSED
+
+    settings, store, spec, keys = claim
+
+    try:
+        ctx = load_job_context(spec.portal)
+        refusal = _refusal(ctx, spec)
+        if refusal is None:
+            manifest = run_export(spec, ctx, store, settings.export_prefix)
+            log.info('export %s published %d rows (%d bytes)', spec.export_id, manifest['rows'], manifest['bytes'])
+            return EXIT_OK
+    except Exception:
+        log.exception('export %s failed', spec.export_id)
+        _record_reason(store, keys, JOB_FAILED)
+        return EXIT_FAILED
+
+    reason, code = refusal
+    log.error('export %s refused: %s', spec.export_id, reason)
+    _record_reason(store, keys, reason)
+    try:
+        store.delete(keys.spec)
+    except Exception:
+        log.exception('could not drop the claim %s', keys.spec)
+
+    return code
