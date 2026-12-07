@@ -32,7 +32,7 @@ from starlette.responses import JSONResponse
 
 from ..lib import agent_tools
 from ..lib.config import common_setting
-from .agent_models import OrderBy, WhereClause
+from .agent_models import OrderBy, WhereClause, where_dicts
 
 logger = logging.getLogger('bioindex.mcp')
 
@@ -92,6 +92,44 @@ def _json_default(value):
         return float(value)
 
     raise TypeError(f'{type(value).__name__} is not JSON serializable')
+
+
+def fit_preview(payload: dict, max_bytes: int) -> dict:
+    """
+    `payload` held to `max_bytes` serialized, by dropping the rows of its
+    preview from the end and saying how many went in a preview_note.
+
+    One with no preview rows has nothing to drop and is returned as it is,
+    however big. If it is still over with no rows left, it is returned so,
+    with an empty preview and the note: the rest is the url and the fields,
+    which are not ours to cut. The payload given is never changed.
+    """
+    def size(value):
+        return len(orjson.dumps(value, default=_json_default))
+
+    rows = payload.get('preview')
+
+    if size(payload) <= max_bytes or not rows:
+        return payload
+
+    def build(kept):
+        return {**payload, 'preview': rows[:kept],
+                'preview_note': f'{len(rows) - kept} preview rows dropped to fit the result limit'}
+
+    # The most rows that fit, or none: a binary search, as render does, since
+    # the payloads worth cutting are the ones far over. With the note on, each
+    # row dropped makes the payload smaller (a row is at least two bytes with
+    # its comma and the note grows by at most a digit), so the rows that fit
+    # are a prefix.
+    fits, over = 0, len(rows) - 1
+    while fits < over:
+        middle = (fits + over + 1) // 2
+        if size(build(middle)) > max_bytes:
+            over = middle - 1
+        else:
+            fits = middle
+
+    return build(fits)
 
 
 def _log(level, outcome, start, fields, result=None, exc_info=False):
@@ -290,7 +328,7 @@ def build_portal_server(ctx, *, gate: Gate, busy_wait: float, export_service=Non
         return agent_tools.query_index(
             ctx, index, keys,
             fields=fields,
-            where=[w.model_dump(exclude_unset=True) for w in where] if where is not None else None,
+            where=where_dicts(where),
             order_by=order_by.model_dump(exclude_unset=True) if order_by is not None else None,
             limit=limit,
         )
@@ -301,6 +339,27 @@ def build_portal_server(ctx, *, gate: Gate, busy_wait: float, export_service=Non
         Map an rsID such as rs7903146 to the variant id that variant indexes are keyed by.
         """
         return agent_tools.lookup_rsid(ctx, rsid)
+
+    # offered only where the portal opted in and the process has a store to put exports in
+    if export_service is not None and ctx.config.exports_enabled:
+        @tool
+        def export(index: str, keys: Keys | None = None, fields: list[str] | None = None,
+                   where: Where = None) -> dict:
+            """
+            Write every matching record, unshaped and unlimited, or the whole index when keys is omitted,
+            as gzip JSON-lines, for results too big for query. pending: call export_status with the
+            export_id in a minute. ready: gives a url and a load_hint. Read reason on busy, refused or failed.
+            """
+            payload = export_service.request(ctx, index, keys, fields, where_dicts(where))
+            return fit_preview(payload, ctx.config.mcp_max_result_bytes)
+
+        @tool
+        def export_status(export_id: str) -> dict:
+            """
+            Report on an export by its export_id, with the same result export gives.
+            """
+            payload = export_service.status(ctx, export_id)
+            return fit_preview(payload, ctx.config.mcp_max_result_bytes)
 
     # the phenotype and dataset tables live in the portal's metadata schema
     if ctx.portal is not None:

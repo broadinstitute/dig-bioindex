@@ -25,6 +25,33 @@ DEFAULTS = dict(
     match_limit=100,
 )
 
+
+def export_settings(local_dir, **overrides):
+    """
+    The export settings of a portal whose exports go to a local directory, as
+    the attributes build_export_service reads from a Config. They have to
+    agree across the portals that export.
+    """
+    return {
+        "export_store": "local",
+        "export_bucket": None,
+        "export_prefix": "exports",
+        "export_local_dir": str(local_dir),
+        "export_url_ttl": 3600,
+        "export_runner": "local",
+        "export_job_queue": None,
+        "export_job_definition": None,
+        "export_max_bytes": 20 * 1024 ** 3,
+        "export_max_queued": 20,
+        "export_daily_bytes": 500 * 1024 ** 3,
+        "export_budget_table": None,
+        "export_cf_domain": None,
+        "export_cf_key_id": None,
+        "export_cf_private_key_secret": None,
+        **overrides,
+    }
+
+
 # not localhost: the SDK's DNS-rebinding guard would refuse it if it were on
 HOST = "bioindex-qa.example.org"
 
@@ -66,4 +93,41 @@ def app_client(contexts, monkeypatch):
     monkeypatch.setattr(server, "_configure_thread_pool", lambda: None)
 
     with TestClient(server.app) as client:
+        yield client
+
+
+class FakeExportService:
+    """
+    Stands in for ExportService: answers every call with `payload`, or raises
+    `error`, and records what it was asked.
+    """
+
+    def __init__(self, payload=None, error=None):
+        self.payload = payload
+        self.error = error
+        self.calls = []
+
+    def _answer(self):
+        if self.error is not None:
+            raise self.error
+        return self.payload
+
+    def request(self, ctx, index, keys, fields, where):
+        self.calls.append(("request", ctx.name, index, keys, fields, where))
+        return self._answer()
+
+    def status(self, ctx, export_id):
+        self.calls.append(("status", ctx.name, export_id))
+        return self._answer()
+
+
+@contextlib.contextmanager
+def exporting(contexts, monkeypatch, service):
+    """
+    The app serving `contexts`, with `service` as the one export service its
+    startup builds.
+    """
+    monkeypatch.setattr(server, "build_export_service", lambda registry: service)
+
+    with app_client(contexts, monkeypatch) as client:
         yield client
