@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import inspect
 import os
 import pathlib
@@ -188,6 +189,46 @@ def test_no_portal_means_nothing_to_restrict(ctx, monkeypatch):
     monkeypatch.setattr(agent_tools, "restricted_keywords", boom)
     assert ctx.portal is None
     assert agent_tools.anonymous_restrictions(ctx) is None
+
+
+# --- restrictions_fingerprint ------------------------------------------------
+
+def test_nothing_restricted_is_the_fingerprint_of_no_keywords():
+    empty = hashlib.sha256(b"[]").hexdigest()[:16]
+
+    assert agent_tools.restrictions_fingerprint(None) == empty
+    assert agent_tools.restrictions_fingerprint({}) == empty
+
+
+def test_the_fingerprint_is_the_sorted_keywords_as_json():
+    restricted = {"phenotype": {"T2D", "BMI"}, "dataset": {"x"}}
+    expected = hashlib.sha256(b'[["dataset",["x"]],["phenotype",["BMI","T2D"]]]').hexdigest()[:16]
+
+    assert agent_tools.restrictions_fingerprint(restricted) == expected
+
+
+def test_the_fingerprint_does_not_depend_on_order():
+    one = {"phenotype": {"a", "b", "c"}, "dataset": {"x", "y"}}
+    other = {"dataset": ["y", "x"], "phenotype": ["c", "a", "b"]}
+
+    assert agent_tools.restrictions_fingerprint(one) == agent_tools.restrictions_fingerprint(other)
+
+
+@pytest.mark.parametrize("changed", [
+    {"phenotype": {"a"}},
+    {"phenotype": {"a", "b", "c"}},
+    {"dataset": {"a", "b"}},
+    {"phenotype": {"a", "b"}, "dataset": {"x"}},
+])
+def test_any_change_in_what_is_restricted_changes_the_fingerprint(changed):
+    base = {"phenotype": {"a", "b"}}
+
+    assert agent_tools.restrictions_fingerprint(changed) != agent_tools.restrictions_fingerprint(base)
+
+
+def test_values_of_mixed_types_still_have_a_fingerprint():
+    # the restriction rows are JSON, so a value need not be a string
+    assert len(agent_tools.restrictions_fingerprint({"n": {1, "1", None}})) == 16
 
 
 # --- match_keys ------------------------------------------------------------

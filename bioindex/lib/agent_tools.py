@@ -13,9 +13,12 @@ record filter.
 """
 import contextlib
 import copy
+import hashlib
 import itertools
 import threading
 import types
+
+import orjson
 
 from . import aws, index, query, shape
 from .auth import restricted_keywords
@@ -34,8 +37,9 @@ EXAMPLE_KEYS = 10
 # How many phenotypes find_phenotypes returns; narrowing `text` is how to see more.
 MAX_PHENOTYPES = 100
 
-# What describe_index worked out, by (portal, index, generation): a new build
-# changes the generation, so a stale description is never served. Bounded so a
+# What describe_index worked out, by (portal, index, generation, restrictions):
+# a new build changes the generation and a newly restricted keyword changes the
+# restrictions, so a stale description is never served. Bounded so a
 # long-lived server does not keep every generation an index has been through.
 _DESCRIBE_CACHE: dict[tuple, dict] = {}
 _DESCRIBE_CACHE_MAX = 256
@@ -79,6 +83,20 @@ def anonymous_restrictions(ctx):
         return None
 
     return restricted_keywords(ctx.portal, ANONYMOUS)
+
+
+def restrictions_fingerprint(restricted) -> str:
+    """
+    A short name for a set of restricted keywords, the same however they were
+    gathered, for keying anything worked out from what an anonymous reader
+    could see: a keyword restricted without a rebuild changes it. None, which
+    restricts nothing, is named as no keywords are.
+    """
+    # the values came from JSON, so they need not all be strings, and their
+    # JSON is an order any mix of them has
+    keywords = sorted([key, sorted(values, key=orjson.dumps)] for key, values in (restricted or {}).items())
+
+    return hashlib.sha256(orjson.dumps(keywords)).hexdigest()[:16]
 
 
 @contextlib.contextmanager
@@ -313,12 +331,12 @@ def _field_summary(records):
     return fields
 
 
-def _sample_fields(ctx, found):
+def _sample_fields(ctx, found, restricted):
     """
     The fields of the first few records of an index, read as an anonymous
     reader would, from its first S3 object only.
     """
-    reader = query.fetch_all(ctx.config, found, restricted=anonymous_restrictions(ctx), key_limit=1)
+    reader = query.fetch_all(ctx.config, found, restricted=restricted, key_limit=1)
 
     try:
         return _field_summary(itertools.islice(reader.records, SAMPLE_RECORDS))
@@ -365,7 +383,8 @@ def describe_index(ctx, index):
     What an index holds, so an agent can query it with a sensible `where`: the
     key columns each key count takes, how a locus is written, the fields of its
     records with a type and an example each, and some real keys to try. Worked
-    out from a sample of the data, and kept until the index is rebuilt.
+    out from a sample of the data, and kept until the index is rebuilt or what
+    an anonymous reader may see changes.
     """
     variants = _variants(ctx, index)
     built = next((v for v in variants if v.is_built), None)
@@ -373,7 +392,8 @@ def describe_index(ctx, index):
     if built is None:
         raise ToolInputError(f"index '{index}' is not built")
 
-    cache_key = (ctx.name, index, index_generation(ctx.engine, index))
+    restricted = anonymous_restrictions(ctx)
+    cache_key = (ctx.name, index, index_generation(ctx.engine, index), restrictions_fingerprint(restricted))
 
     with _DESCRIBE_LOCK:
         cached = _DESCRIBE_CACHE.get(cache_key)
@@ -386,7 +406,7 @@ def describe_index(ctx, index):
             "keys": [list(v.schema.schema_columns) for v in variants],
             "locus": any(v.schema.has_locus for v in variants),
             "locus_format": _locus_format(variants),
-            "fields": _sample_fields(ctx, built),
+            "fields": _sample_fields(ctx, built, restricted),
             "example_keys": _example_keys(ctx, built),
         }
 

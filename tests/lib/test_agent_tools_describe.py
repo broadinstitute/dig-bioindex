@@ -47,11 +47,15 @@ def db(monkeypatch):
     return held
 
 
+RESTRICTED = {"phenotype": {"secret"}}
+
+
 @pytest.fixture
 def ctx(db, monkeypatch):
     config = SimpleNamespace(match_limit=3)
-    # no portal database to ask which keywords are restricted
-    monkeypatch.setattr(agent_tools, "anonymous_restrictions", lambda c: "RESTRICTED")
+    # no portal database to ask which keywords are restricted: a test that
+    # cares sets them on the context
+    monkeypatch.setattr(agent_tools, "anonymous_restrictions", lambda c: getattr(c, "restricted", RESTRICTED))
     return PortalContext(name="p", config=config, engine=MagicMock(), indexes=dict(db.indexes))
 
 
@@ -180,7 +184,7 @@ def test_a_sample_reads_one_object_as_an_anonymous_reader(ctx, sampled):
 
     (fetch,) = sampled.fetches
     assert fetch.index is ctx.indexes[("gene-finder", 1)]
-    assert fetch.restricted == "RESTRICTED"
+    assert fetch.restricted is RESTRICTED
     assert fetch.key_limit == 1
 
 
@@ -363,6 +367,31 @@ def test_describe_caches_per_generation(ctx, sampled):
 
     assert len(sampled.fetches) == 2
     assert set(third["fields"]) == {"g", "h"}
+
+
+def test_a_change_in_restrictions_is_a_new_description(ctx, sampled):
+    # a keyword restricted since the last build must not stay visible in a cached example
+    sampled.records = [{"phenotype": "secret"}]
+    ctx.restricted = None
+    agent_tools.describe_index(ctx, "gene-finder")
+
+    sampled.records = [{"phenotype": "public"}]
+    ctx.restricted = {"phenotype": {"secret"}}
+    out = agent_tools.describe_index(ctx, "gene-finder")
+
+    assert len(sampled.fetches) == 2
+    assert sampled.fetches[1].restricted == {"phenotype": {"secret"}}
+    assert out["fields"]["phenotype"]["example"] == "public"
+
+
+def test_the_same_restrictions_however_gathered_share_a_description(ctx, sampled):
+    ctx.restricted = {"phenotype": {"a", "b"}, "dataset": {"x"}}
+    agent_tools.describe_index(ctx, "gene-finder")
+
+    ctx.restricted = {"dataset": {"x"}, "phenotype": {"b", "a"}}
+    agent_tools.describe_index(ctx, "gene-finder")
+
+    assert len(sampled.fetches) == 1
 
 
 def test_the_generation_is_asked_of_the_index_by_name(ctx, sampled):
