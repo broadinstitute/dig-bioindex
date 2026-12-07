@@ -16,6 +16,7 @@ import urllib.parse
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import botocore.exceptions
 import orjson
 import pytest
 from click.testing import CliRunner
@@ -28,7 +29,7 @@ from bioindex.lib.exports import ExportKeys, ExportService, ExportSpec, export_s
 from bioindex.lib.index import Index
 from bioindex.lib.portal_context import PortalContext
 from bioindex.main import cli
-from tests.lib.fake_reader import make_reader
+from tests.lib.fake_reader import fail_source, make_reader
 
 BUILT = datetime.datetime(2026, 1, 1)
 GENERATION = 'gen-1'
@@ -414,6 +415,40 @@ def test_job_failure_publishes_no_partial_object(job, store, fetched, monkeypatc
     record, = [r for r in caplog.records if r.exc_info]
     assert isinstance(record.exc_info[1], OSError)
     # the claim stays, so the retry has something to run and the web side sees FAILED
+    assert store.read_json(keys.spec)['spec'] == spec.to_json()
+
+
+@pytest.mark.parametrize('source_index', [0, 1, 2])
+def test_job_publishes_nothing_when_a_source_could_not_be_read(job, store, fetched, monkeypatch, caplog,
+                                                              source_index):
+    # a query serves what it could read; an export is shared by id and kept, so
+    # a short one must never be published as if it were whole
+    spec = _spec(keys=None)
+    keys = _keys(spec)
+    bad = []
+
+    def short(*args, **kwargs):
+        reader = make_reader(monkeypatch, SRC)
+
+        def denied(lines):
+            raise botocore.exceptions.ClientError(
+                {'Error': {'Code': 'AccessDenied', 'Message': 'denied'}}, 'GetObject')
+
+        bad.append(fail_source(monkeypatch, reader, source_index, denied))
+        return reader
+
+    monkeypatch.setattr(exports.query, 'fetch_all', short)
+    uri = _claim(store, spec)
+
+    with caplog.at_level(logging.ERROR, logger='bioindex.lib.exports'):
+        assert _run(uri) == 1
+
+    assert not store.exists(keys.data('gene-finder'))
+    assert not store.exists(keys.manifest)
+    assert _files(store) == sorted([keys.error, keys.spec])
+    assert store.read_json(keys.error) == {'reason': 'export failed'}
+    record, = [r for r in caplog.records if r.exc_info]
+    assert str(record.exc_info[1]).startswith(f'1 source(s) could not be read, the first {bad[0]}')
     assert store.read_json(keys.spec)['spec'] == spec.to_json()
 
 

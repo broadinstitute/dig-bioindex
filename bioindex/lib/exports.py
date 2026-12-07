@@ -621,6 +621,13 @@ def run_export(spec: ExportSpec, ctx, store: ExportStore, prefix: str) -> dict:
                 fields.update(dict.fromkeys(row))
                 if len(preview) < PREVIEW_ROWS:
                     preview.append(row)
+
+            # a query serves what it could read, but this file is shared by id
+            # and kept for days, so a short one must never be published. Inside
+            # the block, so that raising discards the object.
+            if reader.missing_sources:
+                raise RuntimeError(f'{len(reader.missing_sources)} source(s) could not be read, '
+                                   f'the first {reader.missing_sources[0]}; the export would be incomplete')
     finally:
         _close(reader)
 
