@@ -13,17 +13,20 @@ setup(
         'bioindex.main',
         'bioindex.server',
     ],
-    # >=3.10 because orjson publishes no wheel below it. Deliberately no upper
-    # bound: this constrains everything that installs bioindex, and the code
-    # itself has no ceiling - the containerised deployment runs it on 3.12. An
-    # earlier <3.12 came from requirements.txt pinning botocore 1.20, which
-    # cannot import there; that is a property of those pins, not of bioindex,
-    # and install_requires floors resolve to a working botocore on 3.12.
+    # >=3.10 because orjson publishes no wheel below it (and botocore 1.44, the
+    # boto floor below, requires 3.10 too). Deliberately no upper bound: this
+    # constrains everything that installs bioindex, and the code itself has no
+    # ceiling - the containerised deployment runs it on 3.12. An earlier <3.12
+    # came from requirements.txt pinning botocore 1.20, which cannot import
+    # there; that is a property of those pins, not of bioindex, and the
+    # install_requires floors resolve to a working botocore on 3.12.
     python_requires='>=3.10',
     install_requires=[
         'aiofiles>=0.6',
-        'botocore>=1.20',
-        'boto3>=1.17',
+        # 1.44 for S3 conditional writes (IfNoneMatch), which exports use to
+        # claim an object without overwriting a concurrent writer's
+        'botocore>=1.44.19',
+        'boto3>=1.44.19',
         'click>=7.0',
         'fastapi>=0.124.4',
         'graphql-core>=3.0',

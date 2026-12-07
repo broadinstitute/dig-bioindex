@@ -331,3 +331,82 @@ class Config:
     @config_var(default=5, type=float)
     def mcp_busy_wait_seconds(self):
         return 'BIOINDEX_MCP_BUSY_WAIT_SECONDS'
+
+    # Export settings are process-wide, like the MCP limits. They are returned
+    # raw: the export service factory decides which store and runner values it
+    # accepts, so a typo surfaces where the choice is acted on.
+
+    @property
+    @config_var()
+    def export_store(self):
+        return 'BIOINDEX_EXPORT_STORE'
+
+    @property
+    @config_var()
+    def export_bucket(self):
+        return 'BIOINDEX_EXPORT_BUCKET'
+
+    @property
+    @config_var(default='exports')
+    def export_prefix(self):
+        return 'BIOINDEX_EXPORT_PREFIX'
+
+    @property
+    @config_var()
+    def export_local_dir(self):
+        return 'BIOINDEX_EXPORT_LOCAL_DIR'
+
+    @property
+    @config_var(default=3600, type=int)
+    def export_url_ttl(self):
+        return 'BIOINDEX_EXPORT_URL_TTL'
+
+    @property
+    @config_var(default='local')
+    def export_runner(self):
+        return 'BIOINDEX_EXPORT_RUNNER'
+
+    @property
+    @config_var()
+    def export_job_queue(self):
+        return 'BIOINDEX_EXPORT_JOB_QUEUE'
+
+    @property
+    @config_var()
+    def export_job_definition(self):
+        return 'BIOINDEX_EXPORT_JOB_DEFINITION'
+
+    @property
+    @config_var(default=20 * 1024 ** 3, type=int)
+    def export_max_bytes(self):
+        return 'BIOINDEX_EXPORT_MAX_BYTES'
+
+    @property
+    @config_var(default=20, type=int)
+    def export_max_queued(self):
+        return 'BIOINDEX_EXPORT_MAX_QUEUED'
+
+    @property
+    @config_var(default=500 * 1024 ** 3, type=int)
+    def export_daily_bytes(self):
+        return 'BIOINDEX_EXPORT_DAILY_BYTES'
+
+    @property
+    @config_var()
+    def export_budget_table(self):
+        return 'BIOINDEX_EXPORT_BUDGET_TABLE'
+
+    @property
+    @config_var()
+    def export_cf_domain(self):
+        return 'BIOINDEX_EXPORT_CF_DOMAIN'
+
+    @property
+    @config_var()
+    def export_cf_key_id(self):
+        return 'BIOINDEX_EXPORT_CF_KEY_ID'
+
+    @property
+    @config_var()
+    def export_cf_private_key_secret(self):
+        return 'BIOINDEX_EXPORT_CF_PRIVATE_KEY_SECRET'
