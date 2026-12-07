@@ -294,17 +294,63 @@ def test_failed_job_deletes_spec_then_resubmits(service, ctx, store, runner):
     ('unknown', None, None, 'export failed'),
     ('failed', None, None, 'export failed'),
 ])
-def test_failed_reason_prefers_the_error_file(service, ctx, store, runner, state, runner_reason, error_file,
-                                             expected):
+def test_failed_reason_prefers_the_error_file(service, ctx, store, runner, clock, state, runner_reason,
+                                             error_file, expected):
     spec = _spec()
     _request(service, ctx)
     runner.states['job-0'] = (state, runner_reason)
     if error_file is not None:
         store.write_json(_keys(spec.export_id).error, error_file)
+    # an unknown job is only taken for lost once its claim is past the grace
+    if state == 'unknown':
+        clock.now += 60
 
     out = _request(service, ctx)
 
     assert out == {'export_id': spec.export_id, 'status': 'failed', 'reason': expected}
+    assert not store.exists(_keys(spec.export_id).spec)
+
+
+def test_request_waits_out_a_young_unknown_job(service, ctx, store, runner, clock):
+    # Batch can briefly miss a job it has only just accepted
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('unknown', None)
+
+    clock.now = START + 59.9
+    assert _request(service, ctx) == {'export_id': spec.export_id, 'status': 'pending'}
+    assert store.read_json(_keys(spec.export_id).spec)['job_id'] == 'job-0'
+    assert len(runner.submitted) == 1
+
+    clock.now = START + 60
+    assert _request(service, ctx) == {'export_id': spec.export_id, 'status': 'failed', 'reason': 'export failed'}
+    assert not store.exists(_keys(spec.export_id).spec)
+    assert len(runner.submitted) == 1
+
+
+def test_status_waits_out_a_young_unknown_job(service, ctx, store, runner, clock):
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('unknown', None)
+
+    clock.now = START + 59.9
+    assert service.status(ctx, spec.export_id) == {'export_id': spec.export_id, 'status': 'pending'}
+    assert store.read_json(_keys(spec.export_id).spec)['job_id'] == 'job-0'
+
+    clock.now = START + 60
+    assert service.status(ctx, spec.export_id) == {
+        'export_id': spec.export_id, 'status': 'failed', 'reason': 'export failed'}
+    assert not store.exists(_keys(spec.export_id).spec)
+    assert len(runner.submitted) == 1
+
+
+def test_a_young_failed_job_is_still_failed(service, ctx, store, runner):
+    # the grace is for a job the runner has no record of, not one it says failed
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('failed', 'exit 1')
+
+    assert service.status(ctx, spec.export_id)['status'] == 'failed'
     assert not store.exists(_keys(spec.export_id).spec)
 
 

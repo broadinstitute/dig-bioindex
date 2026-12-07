@@ -28,7 +28,9 @@ log = logging.getLogger(__name__)
 
 # How long a claim may go without a job id before it is taken for one whose
 # owner died between claiming the export and submitting its job. A submit
-# takes seconds, so a live claim never gets near it.
+# takes seconds, so a live claim never gets near it. It is also how long a
+# runner that has no record of a claim's job is given the benefit of the doubt:
+# Batch can briefly miss a job it has only just accepted.
 UNSTARTED_CLAIM_SECONDS = 60
 
 # A listing knows only a compressed object's stored size; reading it costs the
@@ -318,9 +320,10 @@ class ExportService:
         again.
         """
         ref = claim.get('job_id')
+        young = self.clock() - claim['created_at'] < UNSTARTED_CLAIM_SECONDS
 
         if ref is None:
-            if self.clock() - claim['created_at'] < UNSTARTED_CLAIM_SECONDS:
+            if young:
                 return _pending(export_id)
 
             self._drop_claim(paths, claim)
@@ -328,7 +331,10 @@ class ExportService:
 
         state, reason = self.runner.status(ref)
 
-        if state == 'pending':
+        # a job the runner has not heard of yet is not taken for lost while its
+        # claim is young: dropping it would submit the export a second time
+        # and charge the budget for it twice
+        if state == 'pending' or (state == 'unknown' and young):
             return _pending(export_id)
 
         if state == 'succeeded':
