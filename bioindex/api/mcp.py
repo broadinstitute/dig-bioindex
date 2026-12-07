@@ -47,6 +47,7 @@ such as T2D; find_phenotypes, where offered, looks them up.
 Results are compact JSON; read the note, which says when a result is partial."""
 
 BUSY = 'bioindex is busy; retry in a few seconds'
+INTERNAL_ERROR = 'internal error; it has been logged'
 
 # Every portal's app is served from the path the portal middleware leaves.
 # Stateless JSON: see the module docstring. The rebinding guard is off because
@@ -119,10 +120,13 @@ def _registrar(server, ctx, gate, busy_wait):
             except agent_tools.ToolInputError as e:
                 _log(logging.INFO, 'input_error', start, fields)
                 raise ToolError(str(e)) from e
-            except Exception:
-                # the SDK shows the agent only that the tool failed, not why
+            except Exception as e:
+                # the traceback is logged here, with the portal and the call,
+                # and only here: the SDK takes a ToolError for an expected
+                # failure, so it logs no second one. The agent learns only
+                # that the call failed, never the exception's own text.
                 _log(logging.ERROR, 'error', start, fields, exc_info=True)
-                raise
+                raise ToolError(INTERNAL_ERROR) from e
             finally:
                 gate.release()
 

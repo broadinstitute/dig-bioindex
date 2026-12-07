@@ -62,7 +62,10 @@ class JsonFormatter(logging.Formatter):
 
 
 # uvicorn's own access log is off (the middleware emits the canonical one),
-# and existing loggers stay enabled so bioindex.access survives dictConfig
+# and existing loggers stay enabled so bioindex.access survives dictConfig.
+# Likewise the MCP SDK's: it logs a line at INFO for every stateless request,
+# and bioindex.mcp, a separate tree, already writes the one line per tool call.
+# Its warnings and errors still reach the root handler.
 LOGGING_CONFIG = {
     'version': 1,
     'disable_existing_loggers': False,
@@ -81,5 +84,6 @@ LOGGING_CONFIG = {
         'uvicorn': {'level': 'INFO', 'handlers': ['stdout'], 'propagate': False},
         'uvicorn.error': {'level': 'INFO', 'handlers': ['stdout'], 'propagate': False},
         'uvicorn.access': {'level': 'WARNING', 'handlers': ['stdout'], 'propagate': False},
+        'mcp': {'level': 'WARNING'},
     },
 }

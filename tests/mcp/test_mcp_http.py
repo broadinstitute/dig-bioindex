@@ -219,11 +219,17 @@ def test_unexpected_error_is_masked_and_logged(client, monkeypatch, caplog):
 
     result = _call(client, "query", {"index": "gene-finder", "keys": ["T2D"]})
 
-    assert result["isError"] is True and "secret" not in _text(result)
+    assert result["isError"] is True
+    assert "internal error" in _text(result) and "secret" not in _text(result)
 
     errors = [r for r in _tool_records(caplog) if r.outcome == "error"]
     assert len(errors) == 1
     assert errors[0].tool == "query" and errors[0].exc_info is not None
+
+    # one traceback in all, the one with the portal and the call on it: the
+    # SDK must not log the crash a second time
+    tracebacks = [r for r in caplog.records if r.levelno >= logging.ERROR and r.exc_info]
+    assert tracebacks == errors
 
 
 def test_portal_without_opt_in_is_404(client):
