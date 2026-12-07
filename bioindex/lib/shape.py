@@ -10,6 +10,8 @@ import heapq
 import operator
 import time
 
+import orjson
+
 from typing import Any, Callable, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -360,3 +362,104 @@ def select(reader: 'RecordReader', *, where: list[dict] | None = None, order_by:
         bytes_total=reader.bytes_total,
         ordered=order_by is not None,
     )
+
+
+def _clip(value: Any, max_string: int) -> Any:
+    """
+    Shorten a string value to `max_string` characters, saying how much was cut.
+    Anything that is not a string, including a string nested in a list or an
+    object, is returned as it is.
+    """
+    if isinstance(value, str) and len(value) > max_string:
+        return f'{value[:max_string]}…[+{len(value) - max_string} chars]'
+
+    return value
+
+
+def _budget_note(selection: Selection, returned: int) -> str:
+    """
+    Say that the result comes from only the start of the data.
+    """
+    if selection.bytes_total:
+        pct = round(100 * selection.bytes_scanned / selection.bytes_total)
+    else:
+        pct = 100
+
+    # "first 0%" and "first 100%" would both be wrong for a read that was cut short
+    pct = min(99, max(1, pct))
+
+    if selection.ordered:
+        return f'top {returned} of the first {pct}% scanned; use export for the full result'
+
+    return f'{returned} matches in the first {pct}% scanned; use export for the full result'
+
+
+def render(selection: Selection, *, fields: list[str] | None, max_string: int, max_result_bytes: int,
+           meta: dict) -> dict:
+    """
+    Turn a selection into a compact columnar dict for an agent: one list of
+    column names and, per record, a list of values in that order.
+
+    `fields` picks the columns; None means every field of the rows. Requested
+    fields no row has are still columns, of nulls, and are listed in
+    `unknown_fields` so a misspelling is noticed. Long strings are cut to
+    `max_string` characters. `meta` comes first, so that the keys here win.
+
+    The serialized result, note and all, is held to `max_result_bytes` by
+    dropping rows from the end. If it is still over with no rows left, it is
+    returned as it is: only the metadata and the note remain to be cut.
+    """
+    seen = dict.fromkeys(key for row in selection.rows for key in row)
+    columns = list(seen) if fields is None else list(fields)
+    unknown = [] if fields is None else [name for name in columns if name not in seen]
+
+    table = [[_clip(row.get(name), max_string) for name in columns] for row in selection.rows]
+
+    def build(returned: int) -> dict:
+        dropped = len(table) - returned
+        notes = []
+
+        if not selection.complete:
+            notes.append(_budget_note(selection, returned))
+
+        if dropped:
+            notes.append(f'{dropped} rows dropped to fit the {max_result_bytes} byte limit; '
+                         'request fewer fields or a lower limit')
+
+        result = {
+            **meta,
+            'fields': columns,
+            'rows': table[:returned],
+            'returned': returned,
+            'complete': selection.complete,
+            'matched_scanned': selection.matched_scanned,
+            'bytes_scanned': selection.bytes_scanned,
+            'bytes_total': selection.bytes_total,
+            'note': '; '.join(notes) or None,
+        }
+
+        if unknown:
+            result['unknown_fields'] = unknown
+
+        return result
+
+    def too_big(returned: int) -> bool:
+        return len(orjson.dumps(build(returned))) > max_result_bytes
+
+    if not too_big(len(table)):
+        return build(len(table))
+
+    # Find the most rows that fit, or none. Dropping one row at a time would
+    # serialize a result that is already too big once per row, and the cap
+    # exists for the results that are far too big. Below the full table, each
+    # row dropped makes the result smaller (a row is at least two bytes and the
+    # note grows by at most one), so the rows that fit are a prefix.
+    fits, over = 0, len(table) - 1
+    while fits < over:
+        middle = (fits + over + 1) // 2
+        if too_big(middle):
+            over = middle - 1
+        else:
+            fits = middle
+
+    return build(fits)
