@@ -844,7 +844,8 @@ def _open_claim(spec_uri: str):
             log.error('exports are not enabled for any portal; not running %s', spec_uri)
             return None
 
-        store = make_store(settings)
+        # a job moves objects and never signs a url, so it is not given the means to
+        store = make_store(settings, signing=False)
         if store is None:
             log.error('BIOINDEX_EXPORT_STORE is not set; not running %s', spec_uri)
             return None

@@ -15,13 +15,15 @@ from unittest.mock import MagicMock, patch
 
 import botocore.exceptions
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from bioindex.lib import agent_tools, export_store, exports
 from bioindex.lib.agent_tools import ToolInputError, restrictions_fingerprint
 from bioindex.lib.config import Config
 from bioindex.lib.export_budget import LocalBudget
 from bioindex.lib.export_runner import LocalRunner
-from bioindex.lib.export_store import LocalExportStore
+from bioindex.lib.export_store import CloudFrontExportStore, LocalExportStore
 from bioindex.lib.exports import (ExportKeys, ExportService, ExportSpec, build_export_service,
                                   estimate_read_bytes)
 from bioindex.lib.index import ZERO_DATETIME, Index
@@ -1322,6 +1324,26 @@ def test_build_with_a_local_store_and_no_runner_runs_locally(tmp_path):
 
     assert contexts[0].config.export_runner is None
     assert isinstance(build_export_service(contexts).runner, LocalRunner)
+
+
+def test_build_with_a_cloudfront_store_signs_its_urls(monkeypatch):
+    # the web side is where urls are signed, so it keeps the signing store
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption()).decode()
+    monkeypatch.setattr(export_store.aws, 'secret_lookup', lambda secret_id: {'private_key': pem})
+    monkeypatch.setattr(export_store.boto3, 'client', lambda *a, **kw: MagicMock())
+    # a store beside which the runner must be named; local keeps this off Batch
+    contexts = [_portal('a', BIOINDEX_EXPORTS_ENABLED='true', BIOINDEX_EXPORT_STORE='cloudfront',
+                        BIOINDEX_EXPORT_BUCKET='the-bucket', BIOINDEX_EXPORT_CF_DOMAIN='dxyz.cloudfront.net',
+                        BIOINDEX_EXPORT_CF_KEY_ID='KTEST', BIOINDEX_EXPORT_CF_PRIVATE_KEY_SECRET='the-secret',
+                        BIOINDEX_EXPORT_RUNNER='local')]
+
+    service = build_export_service(contexts)
+
+    assert isinstance(service.store, CloudFrontExportStore)
+    assert service.store.signed_url('exports/a/x/data.jsonl.gz', 60)[0].startswith(
+        'https://dxyz.cloudfront.net/exports/a/x/data.jsonl.gz?Expires=')
 
 
 def test_build_with_a_local_store(tmp_path):

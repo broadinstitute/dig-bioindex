@@ -21,7 +21,7 @@ import orjson
 import pytest
 from click.testing import CliRunner
 
-from bioindex.lib import exports
+from bioindex.lib import export_store, exports
 from bioindex.lib.agent_tools import restrictions_fingerprint
 from bioindex.lib.config import Config
 from bioindex.lib.export_budget import LocalBudget
@@ -583,6 +583,40 @@ def test_job_refuses_without_a_store(job, store, caplog):
     assert 'BIOINDEX_EXPORT_STORE' in caplog.text
     assert _files(store) == before
     assert job.loaded == []
+
+
+def test_job_builds_its_store_without_signing(job, store, monkeypatch):
+    # a job never signs a url, so it must not be made to read the signing key
+    built = []
+
+    def record(settings, **kwargs):
+        built.append(kwargs)
+        return store
+
+    monkeypatch.setattr(exports, 'make_store', record)
+
+    assert _run(_claim(store, _spec(keys=('T2D',)))) == 0
+
+    assert built == [{'signing': False}]
+
+
+def test_job_with_a_cloudfront_store_never_reads_the_signing_secret(job, monkeypatch, caplog):
+    secret = MagicMock(side_effect=AssertionError('the job read the signing key'))
+    monkeypatch.setattr(export_store.aws, 'secret_lookup', secret)
+    client = MagicMock()
+    client.get_object.side_effect = botocore.exceptions.ClientError(
+        {'Error': {'Code': 'NoSuchKey'}}, 'GetObject')
+    monkeypatch.setattr(export_store.boto3, 'client', lambda *a, **kw: client)
+    # no distribution settings at all: the job only reads and writes the bucket
+    job.configs = [_config(BIOINDEX_EXPORTS_ENABLED='true', BIOINDEX_EXPORT_STORE='cloudfront',
+                           BIOINDEX_EXPORT_BUCKET='the-bucket')]
+
+    with caplog.at_level(logging.ERROR, logger='bioindex.lib.exports'):
+        assert _run(f's3://the-bucket/{_keys(_spec(keys=None)).spec}') == 2
+
+    # it got as far as looking for the spec in the bucket
+    assert 'no export spec' in caplog.text
+    secret.assert_not_called()
 
 
 def test_job_refuses_a_missing_spec(job, store, caplog):

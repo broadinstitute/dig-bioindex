@@ -28,6 +28,8 @@ setup(
         'botocore>=1.44.19',
         'boto3>=1.44.19',
         'click>=7.0',
+        # signs CloudFront export urls
+        'cryptography>=51',
         'fastapi>=0.124.4',
         'graphql-core>=3.0',
         'mcp>=2.3,<3',
