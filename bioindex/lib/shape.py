@@ -5,9 +5,15 @@ Agents ask for what they want as plain data (JSON), never as code, so every
 request here is validated up front and compiled into a closure. A request the
 caller got wrong raises ShapeError with a message that is safe to show an agent.
 """
+import dataclasses
+import heapq
 import operator
+import time
 
-from typing import Any, Callable
+from typing import Any, Callable, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .reader import RecordReader
 
 
 class ShapeError(ValueError):
@@ -118,3 +124,200 @@ def compile_where(where: list[dict] | None) -> Callable[[dict], bool]:
     predicates = [_compile_clause(clause, f'where[{i}]') for i, clause in enumerate(where)]
 
     return lambda record: all(predicate(record) for predicate in predicates)
+
+
+@dataclasses.dataclass
+class Budget:
+    """
+    How much one query may read before it has to stop and report what it has.
+    The clock is a parameter so a test can make time pass on demand.
+    """
+    max_bytes: int
+    max_seconds: float
+    clock: Callable[[], float] = time.monotonic
+
+
+@dataclasses.dataclass
+class Selection:
+    """
+    The rows chosen, and how much of the data they were chosen from.
+
+    stop_reason is None when every record was read, 'limit' when the first
+    `limit` records were taken without reading on, and 'bytes' or 'seconds'
+    when the budget cut the read short. Only a budget stop is incomplete: the
+    rows are then the best of what was scanned, not of everything.
+    """
+    rows: list[dict]
+    matched_scanned: int
+    complete: bool
+    stop_reason: str | None
+    bytes_scanned: int
+    bytes_total: int
+    ordered: bool
+
+
+class _Reversed:
+    """
+    Wraps a value so that it compares the opposite way round.
+    """
+    __slots__ = ('value',)
+
+    def __init__(self, value: Any):
+        self.value = value
+
+    def __eq__(self, other: Any) -> bool:
+        return self.value == other.value
+
+    def __lt__(self, other: '_Reversed') -> bool:
+        return other.value < self.value
+
+
+def _rank(value: Any, desc: bool, seq: int) -> tuple:
+    """
+    A key that sorts best-first. Numbers come first, then strings, then
+    everything else (missing, null, booleans, nested values) in either
+    direction, so a field of mixed types never raises. The sequence number
+    comes last so records that tie keep the order the reader gave them.
+    """
+    if _is_number(value):
+        return (0, -value if desc else value, seq)
+
+    if isinstance(value, str):
+        return (1, _Reversed(value) if desc else value, seq)
+
+    return (2, 0, seq)
+
+
+class _Worst:
+    """
+    A heap entry ordered so the worst-ranked record is the root: heapq is a
+    min-heap, and the record to evict from a top-N is the one that ranks last.
+    """
+    __slots__ = ('rank', 'record')
+
+    def __init__(self, rank: tuple, record: dict):
+        self.rank = rank
+        self.record = record
+
+    def __lt__(self, other: '_Worst') -> bool:
+        return other.rank < self.rank
+
+
+class _FirstN:
+    """
+    The first `limit` records offered, in the order offered.
+    """
+
+    def __init__(self, limit: int):
+        self._limit = limit
+        self._rows: list[dict] = []
+
+    def add(self, record: dict) -> None:
+        if len(self._rows) < self._limit:
+            self._rows.append(record)
+
+    def rows(self) -> list[dict]:
+        return self._rows
+
+
+class _TopN:
+    """
+    The `limit` best records offered under an ordering, held in O(limit) memory
+    however many are offered.
+    """
+
+    def __init__(self, limit: int, field: str, desc: bool):
+        self._limit = limit
+        self._field = field
+        self._desc = desc
+        self._seq = 0
+        self._heap: list[_Worst] = []
+
+    def add(self, record: dict) -> None:
+        rank = _rank(record.get(self._field), self._desc, self._seq)
+        self._seq += 1
+
+        if len(self._heap) < self._limit:
+            heapq.heappush(self._heap, _Worst(rank, record))
+
+        # a later record never outranks an equal earlier one, as seq grows
+        elif rank < self._heap[0].rank:
+            heapq.heapreplace(self._heap, _Worst(rank, record))
+
+    def rows(self) -> list[dict]:
+        return [entry.record for entry in sorted(self._heap, key=lambda entry: entry.rank)]
+
+
+def _collector(order_by: dict | None, limit: int) -> _FirstN | _TopN:
+    if order_by is None:
+        return _FirstN(limit)
+
+    if not isinstance(order_by, dict):
+        raise ShapeError('order_by: must be an object with a "field" and optionally "desc"')
+
+    field = order_by.get('field')
+    if not isinstance(field, str) or not field:
+        raise ShapeError('order_by: "field" must be a non-empty string')
+
+    desc = order_by.get('desc', False)
+    if not isinstance(desc, bool):
+        raise ShapeError('order_by: "desc" must be true or false')
+
+    return _TopN(limit, field, desc)
+
+
+def _budget_stop(reader: 'RecordReader', budget: Budget, start: float) -> str | None:
+    if reader.bytes_read >= budget.max_bytes:
+        return 'bytes'
+
+    if budget.clock() - start >= budget.max_seconds:
+        return 'seconds'
+
+    return None
+
+
+def select(reader: 'RecordReader', *, where: list[dict] | None = None, order_by: dict | None = None,
+           limit: int, budget: Budget) -> Selection:
+    """
+    Choose up to `limit` of the reader's records that pass `where`, best first
+    under `order_by` ({'field': str, 'desc': bool = False}), within `budget`.
+
+    With neither `where` nor `order_by` the first `limit` records are the
+    answer, so reading stops there. Anything else has to see every record to
+    know what it left out, so it reads to the end or until the budget runs out,
+    checking after every record. `limit` is at least 1; the caller bounds it.
+    """
+    matches = compile_where(where)
+    collector = _collector(order_by, limit)
+    take_first = not where and order_by is None
+
+    start = budget.clock()
+    matched = 0
+    stop_reason = None
+
+    for record in reader.records:
+        if matches(record):
+            matched += 1
+            collector.add(record)
+
+        if take_first and matched >= limit:
+            stop_reason = 'limit'
+            break
+
+        stop_reason = _budget_stop(reader, budget, start)
+        if stop_reason:
+            break
+
+    # the budget can run out on the very last record, with nothing left unread
+    if stop_reason in ('bytes', 'seconds') and reader.at_end:
+        stop_reason = None
+
+    return Selection(
+        rows=collector.rows(),
+        matched_scanned=matched,
+        complete=stop_reason in (None, 'limit'),
+        stop_reason=stop_reason,
+        bytes_scanned=reader.bytes_read,
+        bytes_total=reader.bytes_total,
+        ordered=order_by is not None,
+    )
