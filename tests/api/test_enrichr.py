@@ -112,3 +112,34 @@ def test_failed_enrich_is_502_and_library_defaults():
     # gene_set_library was omitted, so the default is requested upstream
     (enrich_url,), _ = get.call_args
     assert "backgroundType=KEGG_2015" in enrich_url
+
+
+def test_malformed_body_is_422_without_calling_upstream():
+    with patch("bioindex.api.enrichr.requests.post") as post:
+        missing = client.post("/p/api/enrichr/enrichr", json={"gene_list_desc": "test genes"})
+        not_a_list = client.post("/p/api/enrichr/enrichr", json={
+            "gene_list": "INS",
+            "gene_list_desc": "test genes",
+        })
+
+    assert missing.status_code == 422
+    assert not_a_list.status_code == 422
+    post.assert_not_called()
+
+
+def test_numeric_gene_ids_are_sent_as_text():
+    # pydantic 1 turned numbers into strings for a str field and pydantic 2
+    # does not by default; a list of Entrez ids sent as JSON numbers has to
+    # keep working
+    add_resp, enrich_resp = _upstream(enrich={"KEGG_2015": []})
+
+    with patch("bioindex.api.enrichr.requests.post", return_value=add_resp) as post, \
+            patch("bioindex.api.enrichr.requests.get", return_value=enrich_resp):
+        resp = client.post("/p/api/enrichr/enrichr", json={
+            "gene_list": [3630, 3667],
+            "gene_list_desc": "entrez ids",
+        })
+
+    assert resp.status_code == 200
+    _, kwargs = post.call_args
+    assert kwargs["files"]["list"] == "3630\n3667"
