@@ -65,6 +65,7 @@ Where = Annotated[list[WhereClause] | None, Field(description='filters that must
 Order = Annotated[OrderBy | None, Field(description='rank by one field, desc for largest first')]
 QueryLimit = Annotated[int, Field(ge=1, le=agent_tools.MAX_LIMIT)]
 MatchLimit = Annotated[int, Field(ge=1)]
+DatasetLimit = Annotated[int, Field(ge=1, le=agent_tools.MAX_DATASETS)]
 
 
 def _json_default(value):
@@ -251,11 +252,14 @@ def build_portal_server(ctx, *, gate: anyio.Semaphore, busy_wait: float, export_
             return agent_tools.find_phenotypes(ctx, text=text, group=group)
 
         @tool
-        def list_datasets(group: str | None = None) -> dict:
+        def list_datasets(group: str | None = None, text: str | None = None, phenotype: str | None = None,
+                          limit: DatasetLimit = agent_tools.DEFAULT_DATASETS) -> dict:
             """
-            List the datasets with a phenotype in a disease group, or all of the portal's datasets.
+            List datasets. Optional filters, all of which must hold: group (a disease group), text (every
+            word in the name or description), phenotype (an exact phenotype name the dataset has).
+            more=true means more matched than limit: narrow the filters.
             """
-            return agent_tools.list_datasets(ctx, group=group)
+            return agent_tools.list_datasets(ctx, group=group, text=text, phenotype=phenotype, limit=limit)
 
     return server
 

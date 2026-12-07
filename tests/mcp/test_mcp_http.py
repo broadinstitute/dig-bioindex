@@ -194,14 +194,31 @@ def test_metadata_tools_reach_their_functions(monkeypatch):
     monkeypatch.setattr(agent_tools, "find_phenotypes",
                         lambda ctx, text=None, group=None: seen.append((text, group)) or {"phenotypes": []})
     monkeypatch.setattr(agent_tools, "list_datasets",
-                        lambda ctx, group=None: {"datasets": [{"added": datetime.date(2024, 5, 1)}]})
+                        lambda ctx, **kw: seen.append(kw) or {"datasets": [{"added": datetime.date(2024, 5, 1)}]})
 
     with app_client([stub_ctx("meta", portal=MagicMock(name="portal_engine"))], monkeypatch) as c:
         _call(c, "find_phenotypes", {"text": "glucose", "group": "md"}, portal="meta")
         datasets = _call(c, "list_datasets", {}, portal="meta")
+        _call(c, "list_datasets", {"group": "md", "text": "glucose", "phenotype": "FG", "limit": 200}, portal="meta")
 
-    assert seen == [("glucose", "md")]
+    assert seen == [
+        ("glucose", "md"),
+        {"group": None, "text": None, "phenotype": None, "limit": 50},
+        {"group": "md", "text": "glucose", "phenotype": "FG", "limit": 200},
+    ]
     assert _text(datasets) == '{"datasets":[{"added":"2024-05-01"}]}'
+
+
+@pytest.mark.parametrize("limit", [0, 201, "ten"])
+def test_malformed_dataset_limit_is_refused_before_any_read(monkeypatch, limit):
+    called = []
+    monkeypatch.setattr(agent_tools, "list_datasets", lambda *a, **k: called.append(1) or {})
+
+    with app_client([stub_ctx("meta", portal=MagicMock(name="portal_engine"))], monkeypatch) as c:
+        result = _call(c, "list_datasets", {"limit": limit}, portal="meta")
+
+    assert result["isError"] is True
+    assert not called
 
 
 # --- failures ----------------------------------------------------------------

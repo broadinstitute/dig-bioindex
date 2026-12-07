@@ -612,31 +612,158 @@ def test_more_counts_matches_not_every_phenotype(portal_ctx, monkeypatch):
 
 # --- list_datasets ---------------------------------------------------------
 
-def test_list_datasets_returns_what_the_portal_holds(portal_ctx, monkeypatch):
-    added = datetime(2024, 5, 6)
-    rows = [{"name": "DIAGRAM", "phenotypes": ["T2D"], "added": added, "new": True}]
+def _dataset(name, description="", phenotypes=("T2D",), **rest):
+    """
+    A dataset as query_datasets gives it, every column filled in.
+    """
+    return {
+        "name": name,
+        "description": description,
+        "community": "the community",
+        "phenotypes": list(phenotypes),
+        "ancestry": "EU",
+        "ancestry_name": "European",
+        "tech": "GWAS",
+        "subjects": 1000,
+        "access": "Open",
+        "new": True,
+        "pmid": "12345",
+        "added": datetime(2024, 5, 6),
+        **rest,
+    }
+
+
+DATASETS = [
+    _dataset("DIAGRAM", "Type 2 diabetes meta-analysis", ["T2D", "BMI"]),
+    _dataset("MAGIC", "Glycemic traits in Europeans", ["FG", "HbA1c"]),
+    _dataset("UKBB", None, ["T2D2", "BMI"]),
+    _dataset(None, "Unnamed study of type 2 diabetes", ["T2D"]),
+]
+
+
+@pytest.fixture
+def datasets_ctx(portal_ctx, monkeypatch):
+    portal_ctx.config.mcp_max_string = 500
+    portal_ctx.datasets = list(DATASETS)
     asked = []
 
     def query_datasets(portal, q=None):
         asked.append((portal, q))
-        return rows, 0.5
+        return list(portal_ctx.datasets), 0.5
 
     monkeypatch.setattr(agent_tools, "query_datasets", query_datasets)
-
-    out = agent_tools.list_datasets(portal_ctx, "T2D")
-
-    assert out == {"datasets": rows}
-    # left for the transport to encode
-    assert out["datasets"][0]["added"] is added
-    assert asked == [(portal_ctx.portal, "T2D")]
+    portal_ctx.asked = asked
+    return portal_ctx
 
 
-def test_list_datasets_without_a_group_asks_for_every_dataset(portal_ctx, monkeypatch):
-    asked = []
-    monkeypatch.setattr(agent_tools, "query_datasets", lambda portal, q=None: asked.append(q) or ([], 0.0))
+def _dataset_names(out):
+    return [d["name"] for d in out["datasets"]]
 
-    assert agent_tools.list_datasets(portal_ctx) == {"datasets": []}
-    assert asked == [None]
+
+def test_list_datasets_gives_what_an_agent_needs_to_pick_one(datasets_ctx):
+    out = agent_tools.list_datasets(datasets_ctx)
+
+    assert out["datasets"][0] == {
+        "name": "DIAGRAM",
+        "description": "Type 2 diabetes meta-analysis",
+        "phenotypes": ["T2D", "BMI"],
+        "ancestry": "EU",
+        "ancestry_name": "European",
+        "tech": "GWAS",
+        "subjects": 1000,
+        "pmid": "12345",
+    }
+    assert out["more"] is False
+
+
+def test_list_datasets_asks_the_portal_for_the_group(datasets_ctx):
+    agent_tools.list_datasets(datasets_ctx, "md")
+    agent_tools.list_datasets(datasets_ctx)
+
+    assert datasets_ctx.asked == [(datasets_ctx.portal, "md"), (datasets_ctx.portal, None)]
+
+
+def test_list_datasets_text_needs_every_word_in_the_name_or_description(datasets_ctx):
+    assert _dataset_names(agent_tools.list_datasets(datasets_ctx, text="type 2")) == ["DIAGRAM", None]
+    assert _dataset_names(agent_tools.list_datasets(datasets_ctx, text="DIAGRAM diabetes")) == ["DIAGRAM"]
+    assert _dataset_names(agent_tools.list_datasets(datasets_ctx, text="ukbb")) == ["UKBB"]
+    assert _dataset_names(agent_tools.list_datasets(datasets_ctx, text="GLYCEMIC europe")) == ["MAGIC"]
+    assert agent_tools.list_datasets(datasets_ctx, text="glycemic diabetes")["datasets"] == []
+
+
+def test_list_datasets_phenotype_is_an_exact_name(datasets_ctx):
+    assert _dataset_names(agent_tools.list_datasets(datasets_ctx, phenotype="T2D")) == ["DIAGRAM", None]
+    assert _dataset_names(agent_tools.list_datasets(datasets_ctx, phenotype="BMI")) == ["DIAGRAM", "UKBB"]
+    assert agent_tools.list_datasets(datasets_ctx, phenotype="T2")["datasets"] == []
+    assert agent_tools.list_datasets(datasets_ctx, phenotype="t2d")["datasets"] == []
+
+
+def test_list_datasets_filters_combine(datasets_ctx):
+    out = agent_tools.list_datasets(datasets_ctx, text="diabetes", phenotype="BMI")
+
+    assert _dataset_names(out) == ["DIAGRAM"]
+
+
+@pytest.mark.parametrize("total,limit,shown,more", [
+    (60, None, 50, True), (50, None, 50, False), (3, 2, 2, True), (2, 2, 2, False), (250, 200, 200, True),
+])
+def test_list_datasets_shows_a_page_and_says_if_there_is_more(datasets_ctx, total, limit, shown, more):
+    datasets_ctx.datasets = [_dataset(f"D{i}") for i in range(total)]
+
+    out = agent_tools.list_datasets(datasets_ctx, **({} if limit is None else {"limit": limit}))
+
+    assert _dataset_names(out) == [f"D{i}" for i in range(shown)]
+    assert out["more"] is more
+
+
+def test_more_counts_matches_not_every_dataset(datasets_ctx):
+    datasets_ctx.datasets = [_dataset(f"D{i}") for i in range(60)] + [_dataset("odd", "an odd one")]
+
+    out = agent_tools.list_datasets(datasets_ctx, text="odd", limit=1)
+
+    assert _dataset_names(out) == ["odd"] and out["more"] is False
+
+
+@pytest.mark.parametrize("limit", [0, -1, 201])
+def test_list_datasets_limit_out_of_range_is_refused_before_any_read(datasets_ctx, limit):
+    with pytest.raises(ToolInputError, match="limit must be between 1 and 200"):
+        agent_tools.list_datasets(datasets_ctx, limit=limit)
+
+    assert datasets_ctx.asked == []
+
+
+def test_list_datasets_clips_long_strings(datasets_ctx):
+    datasets_ctx.config.mcp_max_string = 10
+    datasets_ctx.datasets = [_dataset("D", "d" * 30, ["P" * 12])]
+
+    (dataset,) = agent_tools.list_datasets(datasets_ctx)["datasets"]
+
+    assert dataset["description"] == "d" * 10 + "…[+20 chars]"
+    assert dataset["phenotypes"] == ["P" * 10 + "…[+2 chars]"]
+
+
+def test_list_datasets_shows_the_first_phenotypes_and_how_many_more(datasets_ctx):
+    datasets_ctx.datasets = [_dataset("D", phenotypes=[f"P{i}" for i in range(300)])]
+
+    out = agent_tools.list_datasets(datasets_ctx, phenotype="P299")
+
+    (dataset,) = out["datasets"]
+    assert dataset["phenotypes"] == [f"P{i}" for i in range(10)] + ["…[+290 more]"]
+
+
+def test_a_full_page_of_fat_datasets_fits_the_default_result_cap(datasets_ctx):
+    # long descriptions and hundreds of phenotypes each, at the default settings
+    datasets_ctx.datasets = [
+        _dataset(f"dataset-{i:04}", "d" * 3000, [f"phenotype-{j}" for j in range(400)], community="c" * 3000)
+        for i in range(300)
+    ]
+
+    out = agent_tools.list_datasets(datasets_ctx)
+    size = len(orjson.dumps(out))
+
+    assert len(out["datasets"]) == 50 and out["more"] is True
+    # comfortably: well clear of the 64 KiB cap, with room for the envelope
+    assert size < 48 * 1024, size
 
 
 def test_list_datasets_without_metadata_errors(ctx):

@@ -42,6 +42,18 @@ EXAMPLE_DEPTH = 2
 # How many phenotypes find_phenotypes returns; narrowing `text` is how to see more.
 MAX_PHENOTYPES = 100
 
+# How many datasets list_datasets returns at most, and how many it returns when
+# not told; the filters are how to see the rest. Each shows at most this many
+# of its phenotypes, so a dataset with hundreds cannot fill the page.
+MAX_DATASETS = 200
+DEFAULT_DATASETS = 50
+DATASET_PHENOTYPES = 10
+
+# The columns of a dataset that an agent picks one by. The rest are the
+# portal's own bookkeeping (when it was added, whether it is new) or say
+# nothing these do not.
+DATASET_FIELDS = ("name", "description", "phenotypes", "ancestry", "ancestry_name", "tech", "subjects", "pmid")
+
 # What describe_index worked out, by (portal, index, generation, restrictions):
 # a new build changes the generation and a newly restricted keyword changes the
 # restrictions, so a stale description is never served. Bounded so a
@@ -473,6 +485,16 @@ def _require_portal(ctx):
     return ctx.portal
 
 
+def _has_every_word(entry, text):
+    """
+    Whether each word of `text` appears, in either case, in the entry's name
+    or in its description. No word can span the two. No text matches all.
+    """
+    haystack = f"{entry['name'] or ''} {entry['description'] or ''}".lower()
+
+    return all(word in haystack for word in (text or "").lower().split())
+
+
 def find_phenotypes(ctx, text=None, group=None):
     """
     The portal's phenotypes, for one disease group or all of them. Each word
@@ -481,23 +503,48 @@ def find_phenotypes(ctx, text=None, group=None):
     """
     portal = _require_portal(ctx)
     phenotypes, _ = query_phenotypes(portal, group)
-    words = (text or "").lower().split()
-
-    def matches(phenotype):
-        haystack = f"{phenotype['name'] or ''} {phenotype['description'] or ''}".lower()
-        return all(word in haystack for word in words)
-
-    found = [p for p in phenotypes if matches(p)]
+    found = [p for p in phenotypes if _has_every_word(p, text)]
 
     return {"phenotypes": found[:MAX_PHENOTYPES], "more": len(found) > MAX_PHENOTYPES}
 
 
-def list_datasets(ctx, group=None):
+def _slim_dataset(dataset, max_string):
     """
-    The datasets with a phenotype in a disease group, or all of the portal's.
-    Dates are left as they are for the transport to encode.
+    A dataset as an agent is shown it: the columns it picks one by, long
+    strings clipped, and its first few phenotypes with a marker saying how
+    many more it has.
     """
+    slim = {field: shape._clip(dataset[field], max_string) for field in DATASET_FIELDS}
+    phenotypes = dataset["phenotypes"]
+
+    slim["phenotypes"] = [shape._clip(p, max_string) for p in phenotypes[:DATASET_PHENOTYPES]]
+
+    if len(phenotypes) > DATASET_PHENOTYPES:
+        slim["phenotypes"].append(f"…[+{len(phenotypes) - DATASET_PHENOTYPES} more]")
+
+    return slim
+
+
+def list_datasets(ctx, group=None, text=None, phenotype=None, limit=DEFAULT_DATASETS):
+    """
+    One page of the datasets with a phenotype in a disease group, or in the
+    whole portal. Each word of `text` must appear, in either case, in a
+    dataset's name or description, and `phenotype` must be the exact name of
+    one of its phenotypes. `more` says there were more matches than are shown.
+    """
+    # the whole table can run to hundreds of KB, so a page is all one call gets
+    if not 1 <= limit <= MAX_DATASETS:
+        raise ToolInputError(f"limit must be between 1 and {MAX_DATASETS}")
+
     portal = _require_portal(ctx)
     datasets, _ = query_datasets(portal, group)
 
-    return {"datasets": datasets}
+    found = [
+        d for d in datasets
+        if _has_every_word(d, text) and (not phenotype or phenotype in d["phenotypes"])
+    ]
+
+    return {
+        "datasets": [_slim_dataset(d, ctx.config.mcp_max_string) for d in found[:limit]],
+        "more": len(found) > limit,
+    }
