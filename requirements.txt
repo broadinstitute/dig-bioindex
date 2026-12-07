@@ -17,4 +17,4 @@ smart_open==5.0
 sqlalchemy==2.0.3
 starlette==0.50.0
 typing-extensions==4.16.0
-uvicorn[standard]==0.56.0
+uvicorn[standard]==0.54.0

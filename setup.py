@@ -37,7 +37,7 @@ setup(
         'rich>=10.0',
         'smart_open>=5.0',
         'sqlalchemy>=1.4',
-        'uvicorn>=0.13',
+        'uvicorn>=0.31.1',
     ],
     entry_points={
         'console_scripts': ['bioindex=bioindex.main:main'],
