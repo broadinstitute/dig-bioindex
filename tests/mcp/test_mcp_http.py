@@ -9,7 +9,10 @@ import logging
 import threading
 from unittest.mock import MagicMock
 
+import anyio
+import anyio.to_thread
 import pytest
+from mcp.server.mcpserver import MCPServer
 
 import bioindex.api.mcp as mcp_api
 import bioindex.server as server
@@ -255,13 +258,16 @@ async def test_dispatcher_without_a_portal_is_404():
 
 
 def test_busy_when_gate_exhausted(monkeypatch, caplog):
-    gate = threading.BoundedSemaphore(2)
-    gate.acquire()
-    gate.acquire()
-
     real = mcp_api.build_portal_server
-    monkeypatch.setattr(mcp_api, "build_portal_server",
-                        lambda ctx, **kw: real(ctx, **{**kw, "gate": gate, "busy_wait": 0}))
+
+    def exhausted(ctx, **kw):
+        # built here, inside the lifespan, so the gate belongs to the app's loop
+        gate = anyio.Semaphore(2)
+        gate.acquire_nowait()
+        gate.acquire_nowait()
+        return real(ctx, **{**kw, "gate": gate, "busy_wait": 0})
+
+    monkeypatch.setattr(mcp_api, "build_portal_server", exhausted)
     called = []
     monkeypatch.setattr(agent_tools, "list_indexes", lambda ctx: called.append(1) or {})
     caplog.set_level(logging.INFO)
@@ -272,6 +278,98 @@ def test_busy_when_gate_exhausted(monkeypatch, caplog):
     assert result["isError"] and "bioindex is busy" in _text(result)
     assert not called
     assert [r.outcome for r in _tool_records(caplog)] == ["busy"]
+
+
+def test_one_gate_is_shared_by_every_portal(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(ctx):
+        entered.set()
+        release.wait(timeout=10)
+        return {"indexes": []}
+
+    monkeypatch.setattr(agent_tools, "list_indexes", slow)
+    contexts = [stub_ctx(name, mcp_concurrency=1, mcp_busy_wait_seconds=0) for name in ("a", "b")]
+
+    with app_client(contexts, monkeypatch) as c:
+        held = {}
+        holder = threading.Thread(target=lambda: held.update(result=_call(c, "list_indexes", {}, portal="a")))
+        holder.start()
+
+        try:
+            assert entered.wait(timeout=10)
+            # portal a holds the only slot, so b is turned away though it has never been called
+            other = _call(c, "list_indexes", {}, portal="b")
+        finally:
+            release.set()
+            holder.join(timeout=10)
+
+    assert other["isError"] and "bioindex is busy" in _text(other)
+    assert held["result"]["isError"] is False
+
+
+def _probe_tool(gate, busy_wait, body):
+    """
+    A tool registered through the same wrapper as the real ones, returned as
+    the wrapper itself, to drive on the test's own event loop.
+    """
+    register = mcp_api._registrar(MCPServer(), stub_ctx("a"), gate, busy_wait)
+
+    def probe() -> dict:
+        """probe"""
+        return body()
+
+    return register(probe)
+
+
+async def test_a_call_waiting_for_the_gate_holds_no_worker_thread():
+    gate = anyio.Semaphore(1)
+    gate.acquire_nowait()
+    call = _probe_tool(gate, 10, lambda: {"ok": True})
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    borrowed = limiter.borrowed_tokens
+    result = {}
+
+    async def run():
+        result["text"] = await call()
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run)
+
+            # yield until the call is parked on the gate
+            while gate.statistics().tasks_waiting == 0:
+                await anyio.sleep(0)
+
+            # it waits on the event loop: the pool the API's handlers run on is untouched
+            assert limiter.borrowed_tokens == borrowed
+            gate.release()
+
+    assert result["text"] == '{"ok":true}'
+
+
+async def test_a_call_that_waits_too_long_is_busy():
+    gate = anyio.Semaphore(1)
+    gate.acquire_nowait()
+    ran = []
+    call = _probe_tool(gate, 0.01, lambda: ran.append(1) or {})
+
+    with pytest.raises(mcp_api.ToolError, match="bioindex is busy"):
+        await call()
+
+    assert not ran
+    assert gate.statistics().tasks_waiting == 0
+
+
+async def test_the_tool_body_runs_in_a_worker_thread():
+    loop_thread = threading.get_ident()
+    seen = []
+    call = _probe_tool(anyio.Semaphore(1), 0, lambda: seen.append(threading.get_ident()) or {})
+
+    await call()
+
+    # the blocking database and S3 work stays off the event loop
+    assert seen and seen[0] != loop_thread
 
 
 def test_gate_is_released_whatever_the_outcome(monkeypatch):

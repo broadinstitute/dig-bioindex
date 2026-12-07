@@ -17,10 +17,11 @@ request.
 import decimal
 import functools
 import logging
-import threading
 import time
 from typing import Annotated
 
+import anyio
+import anyio.to_thread
 import orjson
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -91,29 +92,40 @@ def _log(level, outcome, start, fields, result=None, exc_info=False):
     logger.log(level, 'tool', exc_info=exc_info, extra=extra)
 
 
+async def _take(gate, busy_wait):
+    """
+    Wait up to `busy_wait` seconds for a slot of `gate`; False if none came.
+
+    The wait is on the event loop, so a call over the cap holds none of the
+    worker threads that the API's sync handlers also run on. A free slot is
+    taken first without waiting, because a zero wait would cancel even that.
+    """
+    try:
+        gate.acquire_nowait()
+        return True
+    except anyio.WouldBlock:
+        pass
+
+    try:
+        with anyio.fail_after(busy_wait):
+            await gate.acquire()
+    except TimeoutError:
+        return False
+
+    return True
+
+
 def _registrar(server, ctx, gate, busy_wait):
     """
     A decorator that registers a tool on `server`, wrapped so that it runs
-    only with a slot of `gate`, and fails in a way that is safe to show.
+    only with a slot of `gate`, and fails in a way that is safe to show. It
+    returns the wrapper.
     """
     def register(fn):
         name = fn.__name__
 
-        @functools.wraps(fn)
-        def call(**kwargs):
-            start = time.monotonic()
-
-            # the arguments that say what was read, but not a where body,
-            # which can be long and says nothing about the cost
-            fields = {'portal': ctx.name, 'tool': name}
-            fields.update({k: kwargs[k] for k in ('index', 'keys') if k in kwargs})
-
-            # wait a little for a slot rather than queue without limit; an
-            # agent told it is busy can retry, a request left queuing just times out
-            if not gate.acquire(timeout=busy_wait):
-                _log(logging.INFO, 'busy', start, fields)
-                raise ToolError(BUSY)
-
+        def run(kwargs, start, fields):
+            # the blocking part: the database and S3 reads, and the encoding
             try:
                 result = fn(**kwargs)
                 text = orjson.dumps(result, default=_json_default).decode()
@@ -127,21 +139,42 @@ def _registrar(server, ctx, gate, busy_wait):
                 # that the call failed, never the exception's own text.
                 _log(logging.ERROR, 'error', start, fields, exc_info=True)
                 raise ToolError(INTERNAL_ERROR) from e
-            finally:
-                gate.release()
 
             _log(logging.INFO, 'ok', start, fields, result)
             return text
 
+        # async, so that the SDK awaits it on the event loop rather than
+        # starting a worker thread for it; wraps() keeps fn's typed signature
+        # as the one the SDK builds the input schema from
+        @functools.wraps(fn)
+        async def call(**kwargs):
+            start = time.monotonic()
+
+            # the arguments that say what was read, but not a where body,
+            # which can be long and says nothing about the cost
+            fields = {'portal': ctx.name, 'tool': name}
+            fields.update({k: kwargs[k] for k in ('index', 'keys') if k in kwargs})
+
+            # wait a little for a slot rather than queue without limit; an
+            # agent told it is busy can retry, a request left queuing just times out
+            if not await _take(gate, busy_wait):
+                _log(logging.INFO, 'busy', start, fields)
+                raise ToolError(BUSY)
+
+            try:
+                return await anyio.to_thread.run_sync(run, kwargs, start, fields)
+            finally:
+                gate.release()
+
         # text only: with structured output the SDK would also send the result
         # as structuredContent, the same payload twice in the agent's context
         server.add_tool(call, description=' '.join(fn.__doc__.split()), structured_output=False)
-        return fn
+        return call
 
     return register
 
 
-def build_portal_server(ctx, *, gate: threading.BoundedSemaphore, busy_wait: float, export_service=None) -> MCPServer:
+def build_portal_server(ctx, *, gate: anyio.Semaphore, busy_wait: float, export_service=None) -> MCPServer:
     """
     The MCP server for one portal. `gate` is shared by every portal in the
     process, since they share its threads, database pools and memory.
@@ -245,7 +278,8 @@ def build_mcp_apps(contexts, export_service=None):
     if concurrency < 1:
         raise RuntimeError('BIOINDEX_MCP_CONCURRENCY must be at least 1')
 
-    gate = threading.BoundedSemaphore(concurrency)
+    # one per process, made here inside the lifespan so it is the serving loop's
+    gate = anyio.Semaphore(concurrency, max_value=concurrency)
     apps = {}
 
     for ctx in enabled:
