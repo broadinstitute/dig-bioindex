@@ -1,5 +1,9 @@
 import ast
 import inspect
+import os
+import pathlib
+import subprocess
+import sys
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -379,14 +383,66 @@ def test_tool_input_error_is_a_value_error():
     assert issubclass(ToolInputError, ValueError)
 
 
-def test_the_module_is_transport_free():
+TRANSPORTS = {"fastapi", "starlette", "mcp"}
+
+
+def _is_api(name):
+    return name == "bioindex.api" or name.startswith("bioindex.api.")
+
+
+def _imported_names(source, package):
+    """
+    Every module a source imports, with a relative import resolved against the
+    package the source lives in. `from . import x` and `from bioindex import x`
+    may each name a submodule, so those count as imports of it too.
+    """
+    parts = package.split(".")
     imported = set()
-    for node in ast.walk(ast.parse(inspect.getsource(agent_tools))):
+
+    for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             imported.update(a.name for a in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0:
-            imported.add(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            base = parts[:len(parts) - (node.level - 1)] if node.level else []
+            target = ".".join(base + ([node.module] if node.module else []))
+            imported.add(target)
+            imported.update(f"{target}.{a.name}" for a in node.names)
 
-    roots = {name.split(".")[0] for name in imported}
-    assert not roots & {"fastapi", "starlette", "mcp"}
-    assert not any(name.startswith("bioindex.api") for name in imported)
+    return imported
+
+
+def test_the_module_is_transport_free():
+    imported = _imported_names(inspect.getsource(agent_tools), agent_tools.__package__)
+
+    assert not {name.split(".")[0] for name in imported} & TRANSPORTS
+    assert not any(_is_api(name) for name in imported)
+
+
+def test_the_import_check_sees_relative_imports():
+    # the check above is only worth having if `..api` cannot slip past it
+    imported = _imported_names("from ..api import portal\nfrom . import aws\nimport fastapi", "bioindex.lib")
+
+    assert "bioindex.api" in imported
+    assert "bioindex.api.portal" in imported
+    assert "bioindex.lib.aws" in imported
+    assert "fastapi" in imported
+
+    assert any(_is_api(name) for name in _imported_names("from .. import api", "bioindex.lib"))
+    assert not any(_is_api(name) for name in _imported_names("from .portal_meta import x", "bioindex.lib"))
+
+
+def test_importing_the_module_loads_no_transport():
+    # what it imports in turn counts too: a lib module that pulled in the web
+    # layer would drag FastAPI into whatever else uses the tools
+    root = pathlib.Path(__file__).resolve().parents[2]
+    code = (
+        "import sys, bioindex.lib.agent_tools\n"
+        f"loaded = sorted(m for m in sys.modules if m.split('.')[0] in {sorted(TRANSPORTS)!r} or m.startswith('bioindex.api'))\n"
+        "print(loaded)\n"
+        "sys.exit(1 if loaded else 0)\n"
+    )
+
+    run = subprocess.run([sys.executable, "-c", code], cwd=root, env={**os.environ, "PYTHONPATH": str(root)},
+                         capture_output=True, text=True)
+
+    assert run.returncode == 0, run.stdout + run.stderr

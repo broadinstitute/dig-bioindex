@@ -12,13 +12,46 @@ public data, and `anonymous_restrictions` is how a caller says so to the
 record filter.
 """
 import contextlib
+import copy
+import itertools
+import threading
 import types
 
 from . import aws, index, query, shape
 from .auth import restricted_keywords
+from .generation import index_generation
+from .portal_meta import query_datasets, query_phenotypes
 
 # What one query may ask for in a single call; export is how an agent gets more.
 MAX_LIMIT = 500
+
+# How many records describe_index reads to learn an index's fields, how long a
+# string example may be, and how many keys it shows as examples.
+SAMPLE_RECORDS = 200
+EXAMPLE_MAX_STRING = 80
+EXAMPLE_KEYS = 10
+
+# How many phenotypes find_phenotypes returns; narrowing `text` is how to see more.
+MAX_PHENOTYPES = 100
+
+# What describe_index worked out, by (portal, index, generation): a new build
+# changes the generation, so a stale description is never served. Bounded so a
+# long-lived server does not keep every generation an index has been through.
+_DESCRIBE_CACHE: dict[tuple, dict] = {}
+_DESCRIBE_CACHE_MAX = 256
+_DESCRIBE_LOCK = threading.Lock()
+
+# orjson yields exactly these types. Looked up by exact type so that a bool is
+# not taken for the int it subclasses.
+_JSON_TYPES = {
+    bool: "boolean",
+    int: "integer",
+    float: "number",
+    str: "string",
+    dict: "object",
+    list: "array",
+    type(None): "null",
+}
 
 
 class ToolInputError(ValueError):
@@ -228,3 +261,176 @@ def query_index(ctx, index, keys, fields=None, where=None, order_by=None, limit=
         max_result_bytes=ctx.config.mcp_max_result_bytes,
         meta={"index": index, "keys": keys},
     )
+
+
+def _variants(ctx, name):
+    """
+    Every index of that name, fewest keys first. Reloads once if the context
+    has not heard of the name, which may have been added since startup.
+    """
+    if not any(known == name for known, _ in ctx.indexes):
+        ctx.indexes = _load_indexes(ctx)
+
+    found = sorted(((arity, i) for (known, arity), i in ctx.indexes.items() if known == name), key=lambda v: v[0])
+
+    if not found:
+        raise ToolInputError(f"unknown index '{name}'; call list_indexes")
+
+    return [i for _, i in found]
+
+
+def _field_summary(records):
+    """
+    For each field in the records, the JSON types it takes and its first value
+    that is not null. A field is null only if it never has anything else, and
+    a record without the field says nothing about it.
+    """
+    types_seen = {}
+    examples = {}
+
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+
+        for field, value in record.items():
+            types_seen.setdefault(field, set()).add(_JSON_TYPES.get(type(value), type(value).__name__))
+
+            if value is not None and field not in examples:
+                examples[field] = value[:EXAMPLE_MAX_STRING] if isinstance(value, str) else value
+
+    fields = {}
+
+    for field, names in types_seen.items():
+        names = names - {"null"} or names
+        fields[field] = {"type": "|".join(sorted(names)), "example": examples.get(field)}
+
+    return fields
+
+
+def _sample_fields(ctx, found):
+    """
+    The fields of the first few records of an index, read as an anonymous
+    reader would, from its first S3 object only.
+    """
+    reader = query.fetch_all(ctx.config, found, restricted=anonymous_restrictions(ctx), key_limit=1)
+
+    try:
+        return _field_summary(itertools.islice(reader.records, SAMPLE_RECORDS))
+    finally:
+        _close(reader)
+
+
+def _example_keys(ctx, found):
+    """
+    A few real values of the index's first key. Nothing for an index that
+    starts with a locus, which has no keys to list, and nothing when the query
+    layer will not match: this is only a description, so it must not fail the
+    call.
+    """
+    if not found.schema.key_columns:
+        return []
+
+    try:
+        return query.match(ctx.config, ctx.engine, found, ["_"], limit=EXAMPLE_KEYS)
+    except ValueError:
+        return []
+
+
+def _locus_format(variants):
+    """
+    How a caller writes the locus key, or None for an index without one.
+    """
+    for found in variants:
+        schema = found.schema
+
+        if not schema.has_locus:
+            continue
+
+        if schema.locus_is_template:
+            return f"{schema.schema_columns[-1]} (template id)"
+
+        return "chr:start-end, chr:pos, or a gene symbol"
+
+    return None
+
+
+def describe_index(ctx, index):
+    """
+    What an index holds, so an agent can query it with a sensible `where`: the
+    key columns each key count takes, how a locus is written, the fields of its
+    records with a type and an example each, and some real keys to try. Worked
+    out from a sample of the data, and kept until the index is rebuilt.
+    """
+    variants = _variants(ctx, index)
+    built = next((v for v in variants if v.is_built), None)
+
+    if built is None:
+        raise ToolInputError(f"index '{index}' is not built")
+
+    cache_key = (ctx.name, index, index_generation(ctx.engine, index))
+
+    with _DESCRIBE_LOCK:
+        cached = _DESCRIBE_CACHE.get(cache_key)
+
+    if cached is None:
+        # no lock while reading: S3 and the database are slow, and two callers
+        # that both miss just do the same work twice
+        cached = {
+            "index": index,
+            "keys": [list(v.schema.schema_columns) for v in variants],
+            "locus": any(v.schema.has_locus for v in variants),
+            "locus_format": _locus_format(variants),
+            "fields": _sample_fields(ctx, built),
+            "example_keys": _example_keys(ctx, built),
+        }
+
+        with _DESCRIBE_LOCK:
+            _DESCRIBE_CACHE[cache_key] = cached
+
+            # dicts keep insertion order, so the first key is the oldest
+            while len(_DESCRIBE_CACHE) > _DESCRIBE_CACHE_MAX:
+                del _DESCRIBE_CACHE[next(iter(_DESCRIBE_CACHE))]
+
+    # a copy, so a caller that edits what it was given cannot change what the
+    # next one is told
+    return copy.deepcopy(cached)
+
+
+def _require_portal(ctx):
+    """
+    The portal database holds the metadata; not every portal has one.
+    """
+    if ctx.portal is None:
+        raise ToolInputError("this portal has no phenotype metadata")
+
+    return ctx.portal
+
+
+def find_phenotypes(ctx, text=None, group=None):
+    """
+    The portal's phenotypes, for one disease group or all of them. Each word
+    of `text` must appear, in either case, in a phenotype's name or
+    description. `more` says there were more matches than are shown.
+    """
+    portal = _require_portal(ctx)
+    phenotypes, _ = query_phenotypes(portal, group)
+    words = (text or "").lower().split()
+
+    def matches(phenotype):
+        haystack = f"{phenotype['name'] or ''} {phenotype['description'] or ''}".lower()
+        return all(word in haystack for word in words)
+
+    found = [p for p in phenotypes if matches(p)]
+
+    return {"phenotypes": found[:MAX_PHENOTYPES], "more": len(found) > MAX_PHENOTYPES}
+
+
+def list_datasets(ctx, group=None):
+    """
+    The datasets with a phenotype in a disease group, or all of the portal's.
+    Dates are left as they are for the transport to encode.
+    """
+    portal = _require_portal(ctx)
+    datasets, _ = query_datasets(portal, group)
+
+    return {"datasets": datasets}
