@@ -34,6 +34,11 @@ SAMPLE_RECORDS = 200
 EXAMPLE_MAX_STRING = 80
 EXAMPLE_KEYS = 10
 
+# How much of a list or object an example shows: its first few entries, to
+# this depth, so that one wide or deep field cannot fill the description.
+EXAMPLE_ITEMS = 3
+EXAMPLE_DEPTH = 2
+
 # How many phenotypes find_phenotypes returns; narrowing `text` is how to see more.
 MAX_PHENOTYPES = 100
 
@@ -303,6 +308,42 @@ def _variants(ctx, name):
     return [i for _, i in found]
 
 
+def _example(value, depth=0):
+    """
+    A value cut down to show as an example. Strings, at any depth, keep their
+    first EXAMPLE_MAX_STRING characters. Lists and objects keep their first
+    EXAMPLE_ITEMS entries and say how many more there were, and below
+    EXAMPLE_DEPTH they are only named, with their size.
+    """
+    if isinstance(value, str):
+        return value[:EXAMPLE_MAX_STRING]
+
+    if isinstance(value, list):
+        if depth >= EXAMPLE_DEPTH:
+            return f"…[{len(value)} items]"
+
+        shown = [_example(item, depth + 1) for item in value[:EXAMPLE_ITEMS]]
+
+        if len(value) > EXAMPLE_ITEMS:
+            shown.append(f"…[+{len(value) - EXAMPLE_ITEMS} more]")
+
+        return shown
+
+    if isinstance(value, dict):
+        if depth >= EXAMPLE_DEPTH:
+            return f"…[{len(value)} keys]"
+
+        entries = list(itertools.islice(value.items(), EXAMPLE_ITEMS))
+        shown = {key: _example(item, depth + 1) for key, item in entries}
+
+        if len(value) > EXAMPLE_ITEMS:
+            shown["…"] = f"[+{len(value) - EXAMPLE_ITEMS} more keys]"
+
+        return shown
+
+    return value
+
+
 def _field_summary(records):
     """
     For each field in the records, the JSON types it takes and its first value
@@ -320,7 +361,7 @@ def _field_summary(records):
             types_seen.setdefault(field, set()).add(_JSON_TYPES.get(type(value), type(value).__name__))
 
             if value is not None and field not in examples:
-                examples[field] = value[:EXAMPLE_MAX_STRING] if isinstance(value, str) else value
+                examples[field] = _example(value)
 
     fields = {}
 

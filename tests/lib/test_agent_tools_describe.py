@@ -3,6 +3,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import orjson
 import pytest
 
 from bioindex.lib import agent_tools
@@ -164,13 +165,60 @@ def test_a_long_string_example_is_cut_to_80_characters(ctx, sampled):
     assert agent_tools.describe_index(ctx, "gene-finder")["fields"]["s"]["example"] == "x" * 80
 
 
-def test_a_nested_example_is_kept_whole(ctx, sampled):
-    sampled.records = [{"o": {"a": ["y" * 200]}, "l": [1, {"b": 2}]}]
+def test_a_small_nested_example_is_kept_whole(ctx, sampled):
+    sampled.records = [{"o": {"a": ["y", 2]}, "l": [1, {"b": 2}, None]}]
 
     fields = agent_tools.describe_index(ctx, "gene-finder")["fields"]
 
-    assert fields["o"]["example"] == {"a": ["y" * 200]}
-    assert fields["l"]["example"] == [1, {"b": 2}]
+    assert fields["o"]["example"] == {"a": ["y", 2]}
+    assert fields["l"]["example"] == [1, {"b": 2}, None]
+
+
+def test_a_nested_string_is_cut_to_80_characters(ctx, sampled):
+    sampled.records = [{"o": {"a": ["y" * 200]}, "l": [{"b": "z" * 81}]}]
+
+    fields = agent_tools.describe_index(ctx, "gene-finder")["fields"]
+
+    assert fields["o"]["example"] == {"a": ["y" * 80]}
+    assert fields["l"]["example"] == [{"b": "z" * 80}]
+
+
+def test_a_long_list_example_shows_its_first_items_and_how_many_more(ctx, sampled):
+    sampled.records = [{"l": list(range(100)), "n": [[1, 2, 3, 4]]}]
+
+    fields = agent_tools.describe_index(ctx, "gene-finder")["fields"]
+
+    assert fields["l"]["example"] == [0, 1, 2, "…[+97 more]"]
+    assert fields["n"]["example"] == [[1, 2, 3, "…[+1 more]"]]
+
+
+def test_a_big_object_example_shows_its_first_keys_and_how_many_more(ctx, sampled):
+    sampled.records = [{"o": {f"k{i}": i for i in range(20)}}]
+
+    example = agent_tools.describe_index(ctx, "gene-finder")["fields"]["o"]["example"]
+
+    assert example == {"k0": 0, "k1": 1, "k2": 2, "…": "[+17 more keys]"}
+
+
+def test_a_deeply_nested_example_only_names_what_is_below(ctx, sampled):
+    sampled.records = [{"o": {"a": {"b": {"c": 1}}, "l": [[1, 2]]}}]
+
+    example = agent_tools.describe_index(ctx, "gene-finder")["fields"]["o"]["example"]
+
+    assert example == {"a": {"b": "…[1 keys]"}, "l": ["…[2 items]"]}
+
+
+def test_a_fat_index_is_still_described_within_the_result_cap(ctx, sampled):
+    # every field a long list of wide objects of long strings, nested again
+    wide = {f"key{i}": "v" * 200 for i in range(20)}
+    record = {f"field{i}": [dict(wide, nested=[wide] * 5)] * 50 for i in range(40)}
+    sampled.records = [record]
+
+    out = agent_tools.describe_index(ctx, "gene-finder")
+    size = len(orjson.dumps(out))
+
+    assert len(out["fields"]) == 40
+    assert size < 64 * 1024, size
 
 
 def test_an_empty_index_has_no_fields(ctx, sampled):
