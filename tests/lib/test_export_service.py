@@ -1,0 +1,781 @@
+"""
+The export service runs on every web task, and many tasks (and an agent's own
+repeat calls) can ask for the same export at once. These pin that they all
+share one file and one job: a request either finds the file, follows the job
+already running, or claims the export and submits exactly one job; and that
+every way out of a claim that does not end in a running job gives the claim
+and the budget back, so an export is never stranded.
+"""
+import datetime
+import inspect
+import logging
+import re
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import botocore.exceptions
+import pytest
+
+from bioindex.lib import agent_tools, exports
+from bioindex.lib.agent_tools import ToolInputError
+from bioindex.lib.config import Config
+from bioindex.lib.export_budget import LocalBudget
+from bioindex.lib.export_runner import LocalRunner
+from bioindex.lib.export_store import LocalExportStore
+from bioindex.lib.exports import (ExportKeys, ExportService, ExportSpec, build_export_service,
+                                  estimate_read_bytes)
+from bioindex.lib.index import ZERO_DATETIME, Index
+from bioindex.lib.portal_context import PortalContext
+from bioindex.lib.reader import RecordReader, RecordSource
+
+BUILT = datetime.datetime(2026, 1, 1)
+GENERATION = 'gen-1'
+PREFIX = 'exports'
+GIB = 1024 ** 3
+MAX_BYTES = 2 * GIB
+MAX_QUEUED = 2
+URL_TTL = 600
+SIZE = 1000
+START = 1_000_000.0
+
+SIZE_REASON = ("export would read about 3.0 GiB; the limit is 2 GiB. "
+               "Narrow the keys; a where clause filters rows but does not reduce the read")
+
+
+class Clock:
+    """A settable epoch clock, so a claim can be made to go stale on demand."""
+
+    def __init__(self, now=START):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class FakeRunner:
+    """
+    Records every submit and answers status from a table a test can script.
+    `on_status` runs before a status is answered, to stand in for whatever
+    another task does meanwhile.
+    """
+
+    def __init__(self):
+        self.submitted = []
+        self.states = {}
+        self.queued = 0
+        self.stop_at = []
+        self.fail_submit = None
+        self.on_status = None
+
+    def submit(self, spec_uri, export_id):
+        if self.fail_submit is not None:
+            raise self.fail_submit
+        ref = f'job-{len(self.submitted)}'
+        self.submitted.append((spec_uri, export_id))
+        self.states[ref] = ('pending', None)
+        return ref
+
+    def status(self, job_ref):
+        if self.on_status is not None:
+            self.on_status(job_ref)
+        return self.states.get(job_ref, ('unknown', None))
+
+    def queued_count(self, stop_at):
+        self.stop_at.append(stop_at)
+        return self.queued
+
+
+def _indexes():
+    return {
+        ('gene-finder', 1): Index('gene-finder', 'GeneFinder', 'finder/', 'phenotype', BUILT, False),
+        ('gene-finder', 2): Index('gene-finder', 'GeneFinder2', 'finder2/', 'phenotype,ancestry', BUILT, False),
+        ('packed', 2): Index('packed', 'Packed2', 'packed2/', 'phenotype,ancestry', BUILT, True),
+        ('pending-index', 1): Index('pending-index', 'Pending', 'pending/', 'gene', ZERO_DATETIME, False),
+    }
+
+
+def _reader(size, bounded=True):
+    """
+    A real RecordReader over one source of `size` bytes. Nothing is read until
+    its records are, so it only ever stands for a size here.
+    """
+    sources = [RecordSource(key='k.json', start=0, end=size, bounded=bounded)]
+    return RecordReader(SimpleNamespace(s3_bucket='b'), sources, SimpleNamespace(compressed=False))
+
+
+@pytest.fixture
+def db(monkeypatch):
+    """The indexes the fake database holds, and how often it was read."""
+    held = SimpleNamespace(indexes=_indexes(), reads=0)
+
+    def list_indexes(engine, filter_built=False):
+        held.reads += 1
+        return list(held.indexes.values())
+
+    monkeypatch.setattr(agent_tools.index.Index, 'list_indexes', list_indexes)
+    return held
+
+
+@pytest.fixture
+def ctx(db, monkeypatch):
+    monkeypatch.setattr(exports, 'index_generation', lambda engine, name: GENERATION)
+    config = SimpleNamespace(exports_enabled=True)
+    return PortalContext(name='p', config=config, engine=MagicMock(), indexes=dict(db.indexes))
+
+
+@pytest.fixture
+def fetched(monkeypatch):
+    """
+    Stand in for query.fetch and query.fetch_all: each call is recorded with the
+    reader it was given, whose size and boundedness a test can set.
+    """
+    held = SimpleNamespace(calls=[], readers=[], size=SIZE, bounded=True, raises=None)
+
+    def answer(kind, args, kwargs):
+        held.calls.append((kind, args, kwargs))
+        if held.raises is not None:
+            raise held.raises
+        reader = _reader(held.size, held.bounded)
+        held.readers.append(reader)
+        return reader
+
+    monkeypatch.setattr(exports.query, 'fetch', lambda *a, **kw: answer('fetch', a, kw))
+    monkeypatch.setattr(exports.query, 'fetch_all', lambda *a, **kw: answer('fetch_all', a, kw))
+    return held
+
+
+@pytest.fixture
+def store(tmp_path):
+    return LocalExportStore(str(tmp_path / 'store'))
+
+
+@pytest.fixture
+def runner():
+    return FakeRunner()
+
+
+@pytest.fixture
+def budget():
+    return LocalBudget(100 * GIB)
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+def _service(store, runner, budget, clock):
+    return ExportService(store, runner, budget, PREFIX, MAX_BYTES, MAX_QUEUED, URL_TTL, clock=clock)
+
+
+@pytest.fixture
+def service(store, runner, budget, clock, fetched):
+    return _service(store, runner, budget, clock)
+
+
+def _spec(index='gene-finder', arity=1, keys=('T2D',), fields=None, where=None):
+    return ExportSpec(portal='p', index=index, arity=arity, keys=keys, fields=fields, where=where,
+                      generation=GENERATION)
+
+
+def _keys(export_id):
+    return ExportKeys(PREFIX, 'p', export_id)
+
+
+def _request(service, ctx, index='gene-finder', keys=('T2D',), fields=None, where=None):
+    return service.request(ctx, index, None if keys is None else list(keys), fields, where)
+
+
+def _claim(store, spec, created_at, job_id=None):
+    doc = {'spec': spec.to_json(), 'created_at': created_at}
+    if job_id is not None:
+        doc['job_id'] = job_id
+    store.write_json(_keys(spec.export_id).spec, doc)
+    return doc
+
+
+def _publish(store, spec):
+    """Write what a finished job leaves: the data object and its manifest."""
+    keys = _keys(spec.export_id)
+    data_key = keys.data(spec.index)
+    with store.open_writer(data_key) as f:
+        f.write(b'gzipped rows')
+    manifest = {
+        'export_id': spec.export_id, 'status': 'ready', 'index': spec.index, 'keys': list(spec.keys),
+        'format': 'jsonl.gz', 'rows': 2, 'bytes': 12, 'fields': ['g', 'p'],
+        'preview': [{'g': 'a', 'p': 0.5}, {'g': 'b', 'p': 0.01}], 'generation': GENERATION,
+        'created_at': START, 'data_key': data_key,
+    }
+    store.write_json(keys.manifest, manifest)
+    return manifest
+
+
+# --- claiming and following a job ---------------------------------------------
+
+def test_first_request_submits_and_is_pending(service, ctx, store, runner, budget, clock):
+    spec = _spec()
+    keys = _keys(spec.export_id)
+
+    out = _request(service, ctx)
+
+    assert out == {'export_id': spec.export_id, 'status': 'pending'}
+    assert runner.submitted == [(store.uri(keys.spec), spec.export_id)]
+    # an envelope, so the job can hand doc['spec'] to from_json, which refuses extra keys
+    doc = store.read_json(keys.spec)
+    assert doc == {'spec': spec.to_json(), 'created_at': clock.now, 'job_id': 'job-0'}
+    assert ExportSpec.from_json(doc['spec']) == spec
+    assert budget.used_today() == SIZE
+
+
+def test_second_request_while_running_does_not_resubmit(service, ctx, runner, budget):
+    first = _request(service, ctx)
+    second = _request(service, ctx)
+
+    assert second == first == {'export_id': _spec().export_id, 'status': 'pending'}
+    assert len(runner.submitted) == 1
+    assert budget.used_today() == SIZE
+
+
+def test_second_service_instance_sees_pending(ctx, fetched, store, runner, clock, tmp_path):
+    # two web tasks: separate services, one store directory, one Batch
+    one = _service(store, runner, LocalBudget(100 * GIB), clock)
+    other = _service(LocalExportStore(str(tmp_path / 'store')), runner, LocalBudget(100 * GIB), clock)
+
+    assert _request(one, ctx)['status'] == 'pending'
+    assert _request(other, ctx) == {'export_id': _spec().export_id, 'status': 'pending'}
+    assert len(runner.submitted) == 1
+
+
+def test_ready_returns_signed_url_and_manifest_fields(service, ctx, store, runner, fetched):
+    spec = _spec()
+    manifest = _publish(store, spec)
+
+    before = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    out = _request(service, ctx)
+    after = datetime.datetime.now(datetime.timezone.utc)
+
+    url, _ = store.signed_url(manifest['data_key'], URL_TTL)
+    expires_at = out.pop('url_expires_at')
+    assert out == {
+        'export_id': spec.export_id, 'status': 'ready', 'url': url, 'format': 'jsonl.gz',
+        'rows': 2, 'bytes': 12, 'fields': ['g', 'p'], 'preview': manifest['preview'],
+        'load_hint': "pd.read_json(url, lines=True, compression='gzip')",
+    }
+    assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', expires_at)
+    expires = datetime.datetime.strptime(expires_at, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
+    assert before + datetime.timedelta(seconds=URL_TTL) <= expires <= after + datetime.timedelta(seconds=URL_TTL)
+    # a finished export costs no size estimate and no job
+    assert fetched.calls == [] and runner.submitted == []
+
+    status = service.status(ctx, spec.export_id)
+    assert status['status'] == 'ready' and status['url'] == url
+
+
+def test_failed_job_deletes_spec_then_resubmits(service, ctx, store, runner):
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('failed', 'exit 1')
+
+    out = _request(service, ctx)
+
+    assert out == {'export_id': spec.export_id, 'status': 'failed', 'reason': 'exit 1'}
+    assert not store.exists(_keys(spec.export_id).spec)
+
+    assert _request(service, ctx)['status'] == 'pending'
+    assert len(runner.submitted) == 2
+    assert store.read_json(_keys(spec.export_id).spec)['job_id'] == 'job-1'
+
+
+@pytest.mark.parametrize('state, runner_reason, error_file, expected', [
+    ('failed', 'exit 3', {'reason': 'index was rebuilt; request the export again'},
+     'index was rebuilt; request the export again'),
+    ('failed', 'exit 1', None, 'exit 1'),
+    ('unknown', 'unexpected Batch status ZOMBIE', None, 'unexpected Batch status ZOMBIE'),
+    ('unknown', None, None, 'export failed'),
+    ('failed', None, None, 'export failed'),
+])
+def test_failed_reason_prefers_the_error_file(service, ctx, store, runner, state, runner_reason, error_file,
+                                             expected):
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = (state, runner_reason)
+    if error_file is not None:
+        store.write_json(_keys(spec.export_id).error, error_file)
+
+    out = _request(service, ctx)
+
+    assert out == {'export_id': spec.export_id, 'status': 'failed', 'reason': expected}
+    assert not store.exists(_keys(spec.export_id).spec)
+
+
+def test_failed_job_does_not_delete_a_newer_claim(service, ctx, store, runner, clock):
+    # another task saw the failure first, dropped the claim and claimed it
+    # again while this one was still asking the runner
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('failed', 'exit 1')
+    newer = {'spec': spec.to_json(), 'created_at': clock.now + 5, 'job_id': 'job-9'}
+    runner.on_status = lambda ref: store.write_json(_keys(spec.export_id).spec, newer)
+
+    out = _request(service, ctx)
+
+    assert out['status'] == 'failed'
+    assert store.read_json(_keys(spec.export_id).spec) == newer
+
+
+def test_succeeded_job_whose_manifest_appeared_meanwhile_is_ready(service, ctx, store, runner):
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('succeeded', None)
+    # the job finishes between the manifest check and the runner's answer
+    runner.on_status = lambda ref: _publish(store, spec)
+
+    out = _request(service, ctx)
+
+    assert out['status'] == 'ready'
+    assert len(runner.submitted) == 1
+
+
+def test_succeeded_job_without_a_manifest_fails_and_drops_the_claim(service, ctx, store, runner):
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('succeeded', None)
+
+    out = _request(service, ctx)
+
+    assert out == {'export_id': spec.export_id, 'status': 'failed',
+                   'reason': 'the export job finished without a result; request it again'}
+    assert not store.exists(_keys(spec.export_id).spec)
+    assert _request(service, ctx)['status'] == 'pending'
+    assert len(runner.submitted) == 2
+
+
+def test_stale_spec_without_job_id_is_retried(service, ctx, store, runner, clock):
+    spec = _spec()
+    _claim(store, spec, created_at=clock.now)
+
+    # a claim that may still be on its way to a submit is waited on
+    clock.now += 59.9
+    assert _request(service, ctx) == {'export_id': spec.export_id, 'status': 'pending'}
+    assert runner.submitted == []
+
+    # its owner died between claiming and submitting
+    clock.now = START + 61
+    assert _request(service, ctx) == {'export_id': spec.export_id, 'status': 'pending'}
+    assert len(runner.submitted) == 1
+    doc = store.read_json(_keys(spec.export_id).spec)
+    assert doc['job_id'] == 'job-0' and doc['created_at'] == START + 61
+
+
+def test_status_of_a_stale_spec_without_job_id_fails(service, ctx, store, runner, clock):
+    spec = _spec()
+    _claim(store, spec, created_at=clock.now)
+
+    assert service.status(ctx, spec.export_id) == {'export_id': spec.export_id, 'status': 'pending'}
+
+    clock.now += 61
+    assert service.status(ctx, spec.export_id) == {
+        'export_id': spec.export_id, 'status': 'failed', 'reason': 'the export was never started; request it again'}
+    assert not store.exists(_keys(spec.export_id).spec)
+    assert service.status(ctx, spec.export_id) == {'export_id': spec.export_id, 'status': 'unknown'}
+    assert runner.submitted == []
+
+
+# --- the caps -----------------------------------------------------------------
+
+def test_refuses_over_max_bytes_with_size(service, ctx, store, runner, budget, fetched):
+    fetched.size = 3 * GIB + 1
+
+    out = _request(service, ctx)
+
+    assert out == {'export_id': _spec().export_id, 'status': 'refused', 'refusal': 'size', 'reason': SIZE_REASON}
+    assert not store.exists(_keys(_spec().export_id).spec)
+    assert runner.submitted == [] and budget.used_today() == 0
+
+
+def test_exactly_max_bytes_is_accepted(service, ctx, runner, fetched):
+    fetched.size = MAX_BYTES
+
+    assert _request(service, ctx)['status'] == 'pending'
+    assert len(runner.submitted) == 1
+
+
+def test_busy_when_queue_full(service, ctx, store, runner, budget):
+    runner.queued = MAX_QUEUED + 1
+
+    out = _request(service, ctx)
+
+    assert out == {'export_id': _spec().export_id, 'status': 'busy',
+                   'reason': 'the export queue is full; try again in a few minutes'}
+    assert runner.stop_at == [MAX_QUEUED]
+    assert not store.exists(_keys(_spec().export_id).spec)
+    assert runner.submitted == [] and budget.used_today() == 0
+
+    # a queue holding exactly the cap still takes one more
+    runner.queued = MAX_QUEUED
+    assert _request(service, ctx)['status'] == 'pending'
+
+
+def test_budget_refusal_deletes_spec(ctx, fetched, store, runner, clock):
+    service = _service(store, runner, LocalBudget(SIZE - 1), clock)
+
+    out = _request(service, ctx)
+
+    assert out == {'export_id': _spec().export_id, 'status': 'refused', 'refusal': 'daily_budget',
+                   'reason': 'daily export budget reached; try again tomorrow (UTC)'}
+    assert not store.exists(_keys(_spec().export_id).spec)
+    assert runner.submitted == []
+
+
+def test_submit_failure_releases_budget(service, ctx, store, runner, budget):
+    boom = RuntimeError('batch is down')
+    runner.fail_submit = boom
+
+    with pytest.raises(RuntimeError) as raised:
+        _request(service, ctx)
+
+    assert raised.value is boom
+    assert not store.exists(_keys(_spec().export_id).spec)
+    assert budget.used_today() == 0
+
+    runner.fail_submit = None
+    assert _request(service, ctx)['status'] == 'pending'
+    assert budget.used_today() == SIZE
+
+
+class _BudgetThatCannotRelease(LocalBudget):
+    def release(self, n):
+        raise botocore.exceptions.ClientError(
+            {'Error': {'Code': 'ProvisionedThroughputExceededException', 'Message': 'slow down'}}, 'UpdateItem')
+
+
+def test_submit_failure_reraises_the_submit_error_when_release_fails(ctx, fetched, store, runner, clock, caplog):
+    boom = RuntimeError('batch is down')
+    runner.fail_submit = boom
+    service = _service(store, runner, _BudgetThatCannotRelease(100 * GIB), clock)
+
+    with caplog.at_level(logging.ERROR, logger='bioindex.lib.exports'):
+        with pytest.raises(RuntimeError) as raised:
+            _request(service, ctx)
+
+    assert raised.value is boom
+    assert not store.exists(_keys(_spec().export_id).spec)
+    logged, = [r for r in caplog.records if r.name == 'bioindex.lib.exports']
+    assert logged.levelno == logging.ERROR
+    assert isinstance(logged.exc_info[1], botocore.exceptions.ClientError)
+
+
+class _BudgetThatCannotReserve(LocalBudget):
+    def reserve(self, n):
+        raise botocore.exceptions.ClientError(
+            {'Error': {'Code': 'ResourceNotFoundException', 'Message': 'no table'}}, 'UpdateItem')
+
+
+def test_budget_error_drops_the_claim(ctx, fetched, store, runner, clock):
+    service = _service(store, runner, _BudgetThatCannotReserve(100 * GIB), clock)
+
+    with pytest.raises(botocore.exceptions.ClientError):
+        _request(service, ctx)
+
+    # not left to look like a job starting until the claim goes stale
+    assert not store.exists(_keys(_spec().export_id).spec)
+    assert runner.submitted == []
+
+
+def test_winning_claim_clears_a_stale_error_file(service, ctx, store):
+    spec = _spec()
+    store.write_json(_keys(spec.export_id).error, {'reason': 'export failed'})
+
+    assert _request(service, ctx)['status'] == 'pending'
+
+    assert not store.exists(_keys(spec.export_id).error)
+    assert service.status(ctx, spec.export_id)['status'] == 'pending'
+
+
+# --- races --------------------------------------------------------------------
+
+class _RacingStore(LocalExportStore):
+    """
+    A store where another request claims the export first: just before this
+    request's exclusive create, `winner` (if any) is written in its place.
+    """
+
+    def __init__(self, root, winner):
+        super().__init__(root)
+        self.winner = winner
+        self.creates = 0
+
+    def create_json_exclusive(self, key, obj):
+        self.creates += 1
+        if self.winner is not None:
+            self.write_json(key, self.winner)
+        return False
+
+
+def test_lost_create_race_reads_winner(ctx, fetched, runner, budget, clock, tmp_path):
+    spec = _spec()
+    winner = {'spec': spec.to_json(), 'created_at': clock.now, 'job_id': 'winner-job'}
+    store = _RacingStore(str(tmp_path / 'store'), winner)
+    runner.states['winner-job'] = ('pending', None)
+    service = _service(store, runner, budget, clock)
+
+    out = _request(service, ctx)
+
+    assert out == {'export_id': spec.export_id, 'status': 'pending'}
+    assert runner.submitted == [] and budget.used_today() == 0
+    assert store.read_json(_keys(spec.export_id).spec) == winner
+
+
+def test_lost_create_race_to_an_unsubmitted_winner_is_pending(ctx, fetched, runner, budget, clock, tmp_path):
+    spec = _spec()
+    store = _RacingStore(str(tmp_path / 'store'), {'spec': spec.to_json(), 'created_at': clock.now})
+    service = _service(store, runner, budget, clock)
+
+    assert _request(service, ctx) == {'export_id': spec.export_id, 'status': 'pending'}
+    assert runner.submitted == []
+
+
+def test_lost_create_race_with_the_spec_gone_is_busy_and_does_not_loop(ctx, fetched, runner, budget, clock,
+                                                                        tmp_path):
+    store = _RacingStore(str(tmp_path / 'store'), winner=None)
+    service = _service(store, runner, budget, clock)
+
+    out = _request(service, ctx)
+
+    assert out == {'export_id': _spec().export_id, 'status': 'busy',
+                   'reason': 'another request is starting this export; retry shortly'}
+    assert store.creates == 1
+    assert runner.submitted == [] and budget.used_today() == 0
+
+
+# --- validation ---------------------------------------------------------------
+
+def test_exports_not_enabled(service, ctx, store, runner, fetched):
+    ctx.config.exports_enabled = False
+
+    with pytest.raises(ToolInputError, match='^exports are not enabled for this portal$'):
+        _request(service, ctx)
+    with pytest.raises(ToolInputError, match='^exports are not enabled for this portal$'):
+        service.status(ctx, _spec().export_id)
+
+    assert fetched.calls == [] and runner.submitted == []
+
+
+def test_bad_where_is_refused_before_anything_is_read(service, ctx, store, runner, fetched):
+    with pytest.raises(ToolInputError, match='op'):
+        _request(service, ctx, where=[{'field': 'p', 'op': '~', 'value': 1}])
+
+    assert fetched.calls == [] and runner.submitted == []
+
+
+def test_wrong_key_count_is_an_input_error(service, ctx, runner):
+    with pytest.raises(ToolInputError, match="takes 1 or 2 keys"):
+        _request(service, ctx, keys=('a', 'b', 'c'))
+
+    assert runner.submitted == []
+
+
+def test_keys_the_query_layer_refuses_are_input_errors(service, ctx, store, runner, fetched):
+    fetched.raises = ValueError('cannot parse locus "chrZ"')
+
+    with pytest.raises(ToolInputError, match='cannot parse locus'):
+        _request(service, ctx)
+
+    assert not store.exists(_keys(_spec().export_id).spec)
+    assert runner.submitted == []
+
+
+def test_estimate_reader_is_unrestricted_and_closed(service, ctx, fetched):
+    _request(service, ctx)
+
+    (kind, args, kwargs), = fetched.calls
+    assert kind == 'fetch'
+    assert args == (ctx.config, ctx.engine, ctx.indexes[('gene-finder', 1)], ['T2D'])
+    # byte ranges do not depend on who is reading
+    assert kwargs == {'restricted': None}
+    reader, = fetched.readers
+    assert inspect.getgeneratorstate(reader.records) == inspect.GEN_CLOSED
+
+
+def test_spec_carries_fields_where_and_generation(service, ctx, store):
+    where = [{'field': 'p', 'op': '<', 'value': 0.05}]
+
+    out = _request(service, ctx, fields=['g', 'p'], where=where)
+
+    spec = _spec(fields=('g', 'p'), where=tuple(where))
+    assert out['export_id'] == spec.export_id
+    assert ExportSpec.from_json(store.read_json(_keys(spec.export_id).spec)['spec']) == spec
+
+
+# --- whole-index exports ------------------------------------------------------
+
+def test_whole_index_estimate_scales_compressed():
+    config = SimpleNamespace(s3_bucket='b')
+    unbounded = [RecordSource(key='a.json.gz', start=0, end=1000, bounded=False)]
+    bounded = [RecordSource(key='a.json.gz', start=0, end=1000, bounded=True)]
+
+    # a listing gives a compressed object's stored size, about a quarter of what is read
+    assert estimate_read_bytes(
+        RecordReader(config, unbounded, SimpleNamespace(compressed=True)), SimpleNamespace(compressed=True)) == 4000
+    assert estimate_read_bytes(
+        RecordReader(config, unbounded, SimpleNamespace(compressed=False)), SimpleNamespace(compressed=False)) == 1000
+    # bounded offsets are already the bytes read
+    assert estimate_read_bytes(
+        RecordReader(config, bounded, SimpleNamespace(compressed=True)), SimpleNamespace(compressed=True)) == 1000
+
+
+def test_whole_index_export_uses_the_lowest_arity(service, ctx, store, fetched, budget):
+    fetched.bounded = False
+
+    out = _request(service, ctx, keys=None)
+
+    spec = _spec(arity=1, keys=None)
+    assert out == {'export_id': spec.export_id, 'status': 'pending'}
+    (kind, args, kwargs), = fetched.calls
+    assert kind == 'fetch_all'
+    assert args == (ctx.config, ctx.indexes[('gene-finder', 1)]) and kwargs == {'restricted': None}
+    assert ExportSpec.from_json(store.read_json(_keys(spec.export_id).spec)['spec']) == spec
+    assert budget.used_today() == SIZE
+
+
+def test_whole_index_export_of_a_compressed_index_is_scaled(service, ctx, fetched, budget):
+    fetched.bounded = False
+
+    out = _request(service, ctx, index='packed', keys=None)
+
+    assert out['export_id'] == _spec(index='packed', arity=2, keys=None).export_id
+    assert budget.used_today() == 4 * SIZE
+
+
+def test_whole_index_reloads_for_a_new_name(service, ctx, db, fetched):
+    db.indexes[('added', 1)] = Index('added', 'Added', 'added/', 'gene', BUILT, False)
+
+    assert _request(service, ctx, index='added', keys=None)['status'] == 'pending'
+    assert db.reads == 1
+
+
+def test_whole_index_of_an_unknown_name_is_an_input_error(service, ctx, db, fetched):
+    with pytest.raises(ToolInputError, match="^unknown index 'nope'; call list_indexes$"):
+        _request(service, ctx, index='nope', keys=None)
+
+    assert db.reads == 1 and fetched.calls == []
+
+
+def test_whole_index_of_an_unbuilt_index_is_an_input_error(service, ctx, fetched):
+    with pytest.raises(ToolInputError, match='not built'):
+        _request(service, ctx, index='pending-index', keys=None)
+
+    assert fetched.calls == []
+
+
+# --- status -------------------------------------------------------------------
+
+def test_status_unknown_id(service, ctx):
+    export_id = 'a' * 24
+
+    assert service.status(ctx, export_id) == {'export_id': export_id, 'status': 'unknown'}
+
+
+def test_status_follows_the_job(service, ctx, runner):
+    export_id = _request(service, ctx)['export_id']
+
+    assert service.status(ctx, export_id) == {'export_id': export_id, 'status': 'pending'}
+
+    runner.states['job-0'] = ('failed', 'exit 1')
+    assert service.status(ctx, export_id) == {'export_id': export_id, 'status': 'failed', 'reason': 'exit 1'}
+    assert len(runner.submitted) == 1
+
+
+def test_status_reports_an_error_file_without_a_spec(service, ctx, store):
+    # the job refused the export, wrote why, and dropped the claim itself
+    export_id = _spec().export_id
+    store.write_json(_keys(export_id).error, {'reason': 'index was rebuilt; request the export again'})
+
+    assert service.status(ctx, export_id) == {
+        'export_id': export_id, 'status': 'failed', 'reason': 'index was rebuilt; request the export again'}
+
+
+@pytest.mark.parametrize('export_id', [
+    '../../../etc/passwd',
+    'A' * 24,
+    'a' * 23,
+    'a' * 25,
+    'a' * 24 + '\n',
+    'a' * 12 + '/' + 'a' * 11,
+    'g' * 24,
+])
+def test_status_rejects_malformed_ids(service, ctx, export_id):
+    with pytest.raises(ToolInputError, match='^unknown export id format$'):
+        service.status(ctx, export_id)
+
+
+# --- building the service -----------------------------------------------------
+
+MINIMAL = {
+    'BIOINDEX_S3_BUCKET': 'test-bucket',
+    'BIOINDEX_RDS_INSTANCE': 'test-instance',
+    'BIOINDEX_RDS_USERNAME': 'user',
+    'BIOINDEX_RDS_PASSWORD': 'pass',
+    'BIOINDEX_BIO_SCHEMA': 'testbio',
+}
+
+
+def _portal(name, **settings):
+    with patch('bioindex.lib.config.describe_rds_instance',
+               return_value={'host': 'h', 'port': 3306, 'name': 'test-instance'}):
+        config = Config.from_dict({**MINIMAL, **settings})
+    return PortalContext(name=name, config=config, engine=None, indexes={})
+
+
+def test_build_without_exports_enabled_is_none():
+    assert build_export_service([_portal('a'), _portal('b', BIOINDEX_EXPORT_STORE='local')]) is None
+
+
+def test_build_refuses_settings_that_differ(tmp_path):
+    contexts = [
+        _portal('a', BIOINDEX_EXPORTS_ENABLED='true', BIOINDEX_EXPORT_STORE='local',
+                BIOINDEX_EXPORT_LOCAL_DIR=str(tmp_path), BIOINDEX_EXPORT_MAX_BYTES='100'),
+        _portal('b', BIOINDEX_EXPORTS_ENABLED='true', BIOINDEX_EXPORT_STORE='local',
+                BIOINDEX_EXPORT_LOCAL_DIR=str(tmp_path), BIOINDEX_EXPORT_MAX_BYTES='200'),
+    ]
+
+    with pytest.raises(RuntimeError, match='export_max_bytes differs'):
+        build_export_service(contexts)
+
+
+def test_build_ignores_settings_of_portals_without_exports(tmp_path):
+    contexts = [
+        _portal('a', BIOINDEX_EXPORTS_ENABLED='true', BIOINDEX_EXPORT_STORE='local',
+                BIOINDEX_EXPORT_LOCAL_DIR=str(tmp_path)),
+        _portal('b', BIOINDEX_EXPORT_STORE='s3'),
+    ]
+
+    assert isinstance(build_export_service(contexts), ExportService)
+
+
+def test_build_without_a_store_is_none_and_warns(caplog):
+    contexts = [_portal('a', BIOINDEX_EXPORTS_ENABLED='true'), _portal('b', BIOINDEX_EXPORTS_ENABLED='true'),
+                _portal('c')]
+
+    with caplog.at_level(logging.WARNING, logger='bioindex.lib.exports'):
+        assert build_export_service(contexts) is None
+
+    warning, = [r for r in caplog.records if r.name == 'bioindex.lib.exports']
+    assert warning.levelno == logging.WARNING
+    assert warning.getMessage() == (
+        'exports are enabled for a, b but BIOINDEX_EXPORT_STORE is not set; no portal will offer exports')
+
+
+def test_build_with_a_local_store(tmp_path):
+    contexts = [_portal('a', BIOINDEX_EXPORTS_ENABLED='true', BIOINDEX_EXPORT_STORE='local',
+                        BIOINDEX_EXPORT_LOCAL_DIR=str(tmp_path), BIOINDEX_EXPORT_PREFIX='exp',
+                        BIOINDEX_EXPORT_MAX_BYTES='100', BIOINDEX_EXPORT_MAX_QUEUED='3',
+                        BIOINDEX_EXPORT_URL_TTL='60', BIOINDEX_EXPORT_DAILY_BYTES='1000')]
+
+    service = build_export_service(contexts)
+
+    assert isinstance(service.store, LocalExportStore)
+    assert isinstance(service.runner, LocalRunner)
+    assert isinstance(service.budget, LocalBudget)
+    assert (service.prefix, service.max_bytes, service.max_queued, service.url_ttl) == ('exp', 100, 3, 60)
+    assert service.budget.reserve(1000) and not service.budget.reserve(1)
