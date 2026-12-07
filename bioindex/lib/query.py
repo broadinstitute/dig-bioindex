@@ -92,6 +92,15 @@ def count(config, engine, index, q):
     """
     reader = fetch_all(config, index) if len(q) == 0 else _run_query(config, engine, index, q, None)
 
+    return estimate_count(reader)
+
+
+def estimate_count(reader):
+    """
+    Estimate how many records a reader will yield, by sampling its first few.
+    Split from `count` so a caller that builds its own reader can size it the
+    same way.
+    """
     # read a couple hundred records to get the total bytes read
     records = list(zip(range(500), reader.records))
 
