@@ -266,14 +266,40 @@ def _collector(order_by: dict | None, limit: int) -> _FirstN | _TopN:
     return _TopN(limit, field, desc)
 
 
-def _budget_stop(reader: 'RecordReader', budget: Budget, start: float) -> str | None:
-    if reader.bytes_read >= budget.max_bytes:
-        return 'bytes'
+class _BudgetWatch:
+    """
+    Tells whether a budget has run out. It is asked from two places, the reader
+    after every line it consumes and select after every record it is handed,
+    and reads the clock once per line however often it is asked about it.
+    """
 
-    if budget.clock() - start >= budget.max_seconds:
-        return 'seconds'
+    def __init__(self, reader: 'RecordReader', budget: Budget):
+        self._reader = reader
+        self._budget = budget
+        self._start = budget.clock()
+        self._reason = None
 
-    return None
+        # nothing can be over budget before a line has been read
+        self._looked_at = 0
+
+    def over(self) -> str | None:
+        """
+        'bytes' or 'seconds' once the budget has run out, otherwise None.
+        """
+        if self._reader.bytes_read != self._looked_at:
+            self._looked_at = self._reader.bytes_read
+            self._reason = self._look()
+
+        return self._reason
+
+    def _look(self) -> str | None:
+        if self._reader.bytes_read >= self._budget.max_bytes:
+            return 'bytes'
+
+        if self._budget.clock() - self._start >= self._budget.max_seconds:
+            return 'seconds'
+
+        return None
 
 
 def select(reader: 'RecordReader', *, where: list[dict] | None = None, order_by: dict | None = None,
@@ -286,27 +312,40 @@ def select(reader: 'RecordReader', *, where: list[dict] | None = None, order_by:
     answer, so reading stops there. Anything else has to see every record to
     know what it left out, so it reads to the end or until the budget runs out,
     checking after every record. `limit` is at least 1; the caller bounds it.
+
+    Lines the reader drops as restricted or filtered never reach the loop, so
+    the reader is also told to stop itself when the budget runs out: otherwise
+    a key that is mostly dropped would be scanned without any ceiling.
     """
     matches = compile_where(where)
     collector = _collector(order_by, limit)
     take_first = not where and order_by is None
 
-    start = budget.clock()
+    watch = _BudgetWatch(reader, budget)
     matched = 0
     stop_reason = None
 
-    for record in reader.records:
-        if matches(record):
-            matched += 1
-            collector.add(record)
+    reader.set_stop_condition(lambda: watch.over() is not None)
+    try:
+        for record in reader.records:
+            if matches(record):
+                matched += 1
+                collector.add(record)
 
-        if take_first and matched >= limit:
-            stop_reason = 'limit'
-            break
+            if take_first and matched >= limit:
+                stop_reason = 'limit'
+                break
 
-        stop_reason = _budget_stop(reader, budget, start)
-        if stop_reason:
-            break
+            stop_reason = watch.over()
+            if stop_reason:
+                break
+    finally:
+        reader.set_stop_condition(None)
+
+    # the records ran out before the data did: the reader stopped itself on a
+    # line it dropped, so the budget is why
+    if stop_reason is None and not reader.at_end:
+        stop_reason = watch.over()
 
     # the budget can run out on the very last record, with nothing left unread
     if stop_reason in ('bytes', 'seconds') and reader.at_end:

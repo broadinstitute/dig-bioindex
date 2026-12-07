@@ -31,9 +31,10 @@ def _fake_read_lined_object(bucket, key, offset=0, length=None):
     return iter(line.decode() for line in body.splitlines())
 
 
-def make_reader(monkeypatch, sources: list[list[dict]]) -> RecordReader:
+def make_reader(monkeypatch, sources: list[list[dict]], **reader_args) -> RecordReader:
     """
     A RecordReader with one bounded source per inner list of records.
+    `reader_args` (record_filter, restricted, ...) go to the RecordReader as is.
     """
     monkeypatch.setattr("bioindex.lib.reader.read_lined_object", _fake_read_lined_object)
 
@@ -48,4 +49,4 @@ def make_reader(monkeypatch, sources: list[list[dict]]) -> RecordReader:
     config = types.SimpleNamespace(s3_bucket="test-bucket")
     index = types.SimpleNamespace(compressed=False)
 
-    return RecordReader(config, record_sources, index)
+    return RecordReader(config, record_sources, index, **reader_args)
