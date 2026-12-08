@@ -67,3 +67,14 @@ def test_unknown_portal_404_with_valid_portals():
     body = resp.json()
     assert "valid_portals" in body
     assert "p" in body["valid_portals"]
+
+
+def test_openapi_schema_renders():
+    # FastAPI builds this from every route's parameters and request models
+    # through pydantic, so it is where a pydantic upgrade breaks first
+    resp = client.get("/openapi.json")
+    assert resp.status_code == 200
+
+    spec = resp.json()
+    assert "/api/bio/query/{index}" in spec["paths"]
+    assert "gene_list" in spec["components"]["schemas"]["EnrichrRequest"]["properties"]

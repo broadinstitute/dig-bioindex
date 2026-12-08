@@ -49,6 +49,14 @@ def _bgzip_env():
     return env
 
 
+class _StopRead(Exception):
+    """
+    Raised inside the reading generators to end the read early. A generator
+    cannot raise StopIteration (PEP 479), and unwinding by exception lets every
+    open bgzip subprocess be cleaned up exactly as when a read is abandoned.
+    """
+
+
 @dataclasses.dataclass(frozen=True)
 class RecordSource:
     """
@@ -120,6 +128,7 @@ class RecordReader:
         self.filtered_count = 0
         self.restricted_count = 0
         self.limit = None
+        self._stop_condition = None
         self._source_index = start_source_index
         self._source_byte_offset = 0
         self._start_source_index = start_source_index
@@ -148,7 +157,21 @@ class RecordReader:
 
     def _readall(self):
         """
-        A generator that reads each of the records from S3 for the sources.
+        A generator that reads each of the records from S3 for the sources,
+        ending early if the stop condition says to.
+        """
+        try:
+            yield from self._read_sources()
+        except _StopRead:
+            # not _exhausted: unread data remains, and at_end has to say so
+            return
+
+        # outer source-loop completed normally — every source fully consumed
+        self._exhausted = True
+
+    def _read_sources(self):
+        """
+        Yield each of the records from S3 for the sources.
 
         On resume, the reader opens source[start_source_index] at
         source.start + start_byte_offset, so previously-returned bytes are
@@ -160,6 +183,10 @@ class RecordReader:
             # skip sources before the resume point
             if i < self._start_source_index:
                 continue
+
+            # a condition already met (a chained reader starts after another
+            # has stopped) must not cost a source being opened
+            self._stop_if_asked()
 
             self._source_index = i
 
@@ -217,9 +244,6 @@ class RecordReader:
                 logging.error('Failed to read key %s; some records missing', source.key)
             except FileNotFoundError:
                 logging.error('Failed to read key %s; some records missing', source.key)
-
-        # outer source-loop completed normally — every source fully consumed
-        self._exhausted = True
 
     def _read_compressed(self, source):
         """
@@ -301,14 +325,24 @@ class RecordReader:
 
         if not verify_record(record, self.restricted):
             self.restricted_count += 1
-            return
-
-        if self.record_filter is None or self.record_filter(record):
+        elif self.record_filter is None or self.record_filter(record):
             self.count += 1
             self.matched_bytes += line_bytes
             yield record
         else:
             self.filtered_count += 1
+
+        # asked after the yield, so a record is handed over before the read is
+        # cut short on its account; and asked for dropped lines too, since
+        # those would otherwise run on with nothing downstream to stop them
+        self._stop_if_asked()
+
+    def _stop_if_asked(self):
+        """
+        End the read if the stop condition is met.
+        """
+        if self._stop_condition is not None and self._stop_condition():
+            raise _StopRead
 
     @property
     def at_end(self):
@@ -339,6 +373,15 @@ class RecordReader:
 
         # update the iterator so it stops once the limit is reached
         self.records = itertools.takewhile(lambda _: self.count <= self.limit, self.records)
+
+    def set_stop_condition(self, predicate):
+        """
+        End the read early once predicate() is true, or lift the condition with
+        None. It is asked after every line consumed, not only those that yield
+        a record, so a run of restricted or filtered lines can be cut short.
+        The data has not run out then: at_end stays False.
+        """
+        self._stop_condition = predicate
 
 
 class MultiRecordReader:
@@ -424,3 +467,11 @@ class MultiRecordReader:
         """
         for r in self.readers:
             r.set_limit(limit)
+
+    def set_stop_condition(self, predicate):
+        """
+        End the read early once predicate() is true, whichever reader it is
+        asked of. Readers that come after the stop open nothing.
+        """
+        for r in self.readers:
+            r.set_stop_condition(predicate)

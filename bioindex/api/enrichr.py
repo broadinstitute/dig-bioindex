@@ -2,7 +2,7 @@ from typing import List
 
 import fastapi
 import requests
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 # create web server
 router = fastapi.APIRouter()
@@ -27,6 +27,10 @@ RESULT_KEYS = [
 
 
 class EnrichrRequest(BaseModel):
+    # pydantic 1 accepted JSON numbers for these str fields and pydantic 2
+    # rejects them; keep accepting a gene list of numeric (e.g. Entrez) ids
+    model_config = ConfigDict(coerce_numbers_to_str=True)
+
     gene_set_library: str = 'KEGG_2015'
     gene_list: List[str]
     gene_list_desc: str
