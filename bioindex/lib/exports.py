@@ -553,6 +553,12 @@ def build_export_service(contexts) -> ExportService | None:
                     ', '.join(ctx.name for ctx in enabled))
         return None
 
+    # An unset runner runs exports locally, which suits a local store on a
+    # development box. Beside a shared store it would be a deployment that
+    # forgot to name its runner, and its web tasks would run every export.
+    if settings.export_store != 'local' and not settings.export_runner:
+        raise ValueError('BIOINDEX_EXPORT_RUNNER must be set when BIOINDEX_EXPORT_STORE is s3 or cloudfront')
+
     return ExportService(
         store,
         make_runner(settings),

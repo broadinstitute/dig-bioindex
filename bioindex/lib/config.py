@@ -361,8 +361,10 @@ class Config:
     def export_url_ttl(self):
         return 'BIOINDEX_EXPORT_URL_TTL'
 
+    # no default: a store other than a local directory needs it named, or the
+    # web tasks would run every export themselves
     @property
-    @config_var(default='local')
+    @config_var()
     def export_runner(self):
         return 'BIOINDEX_EXPORT_RUNNER'
 

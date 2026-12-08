@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 import botocore.exceptions
 import pytest
 
-from bioindex.lib import agent_tools, exports
+from bioindex.lib import agent_tools, export_store, exports
 from bioindex.lib.agent_tools import ToolInputError, restrictions_fingerprint
 from bioindex.lib.config import Config
 from bioindex.lib.export_budget import LocalBudget
@@ -908,6 +908,41 @@ def test_build_without_a_store_is_none_and_warns(caplog):
     assert warning.levelno == logging.WARNING
     assert warning.getMessage() == (
         'exports are enabled for a, b but BIOINDEX_EXPORT_STORE is not set; no portal will offer exports')
+
+
+S3_STORE = dict(BIOINDEX_EXPORTS_ENABLED='true', BIOINDEX_EXPORT_STORE='s3', BIOINDEX_EXPORT_BUCKET='test-exports')
+RUNNER_REQUIRED = '^BIOINDEX_EXPORT_RUNNER must be set when BIOINDEX_EXPORT_STORE is s3 or cloudfront$'
+
+
+@pytest.fixture
+def s3_client(monkeypatch):
+    # an S3 store builds its client at once; nothing here may reach AWS
+    monkeypatch.setattr(export_store.boto3, 'client', lambda *a, **k: MagicMock(name='s3'))
+
+
+@pytest.mark.parametrize('runner', [None, ''])
+def test_build_with_an_s3_store_and_no_runner_fails(s3_client, runner):
+    # left unset, a web task would run every export itself
+    settings = dict(S3_STORE) if runner is None else dict(S3_STORE, BIOINDEX_EXPORT_RUNNER=runner)
+
+    with pytest.raises(ValueError, match=RUNNER_REQUIRED):
+        build_export_service([_portal('a', **settings)])
+
+
+def test_build_with_an_s3_store_and_the_local_runner_named_is_allowed(s3_client):
+    # a development box exporting to a real bucket
+    service = build_export_service([_portal('a', BIOINDEX_EXPORT_RUNNER='local', **S3_STORE)])
+
+    assert isinstance(service.store, export_store.S3ExportStore)
+    assert isinstance(service.runner, LocalRunner)
+
+
+def test_build_with_a_local_store_and_no_runner_runs_locally(tmp_path):
+    contexts = [_portal('a', BIOINDEX_EXPORTS_ENABLED='true', BIOINDEX_EXPORT_STORE='local',
+                        BIOINDEX_EXPORT_LOCAL_DIR=str(tmp_path))]
+
+    assert contexts[0].config.export_runner is None
+    assert isinstance(build_export_service(contexts).runner, LocalRunner)
 
 
 def test_build_with_a_local_store(tmp_path):

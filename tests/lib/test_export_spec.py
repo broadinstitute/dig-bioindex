@@ -155,7 +155,8 @@ def test_export_defaults():
     assert c.export_prefix == 'exports'
     assert c.export_local_dir is None
     assert c.export_url_ttl == 3600
-    assert c.export_runner == 'local'
+    # unset, not local: an S3 store must name its runner, or web tasks would run exports
+    assert c.export_runner is None
     assert c.export_job_queue is None
     assert c.export_job_definition is None
     assert c.export_max_bytes == 20 * 1024 ** 3
