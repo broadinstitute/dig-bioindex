@@ -7,7 +7,7 @@ import decimal
 import json
 import logging
 import threading
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import anyio
 import anyio.to_thread
@@ -17,9 +17,11 @@ from mcp.server.mcpserver import MCPServer
 import bioindex.api.mcp as mcp_api
 import bioindex.server as server
 from bioindex.lib import agent_tools, shape
+from bioindex.lib.config import Config
+from bioindex.lib.portal_context import PortalContext
 from bioindex.log_config import JsonFormatter
 
-from .helpers import HOST, app_client, rpc, stub_ctx
+from .helpers import DEFAULTS, HOST, app_client, rpc, stub_ctx
 
 CORE_TOOLS = {"list_indexes", "describe_index", "match_keys", "count", "query", "lookup_rsid"}
 METADATA_TOOLS = {"find_phenotypes", "list_datasets"}
@@ -373,7 +375,7 @@ def test_one_gate_is_shared_by_every_portal(monkeypatch):
         return {"indexes": []}
 
     monkeypatch.setattr(agent_tools, "list_indexes", slow)
-    contexts = [stub_ctx(name, mcp_concurrency=1, mcp_busy_wait_seconds=0) for name in ("a", "b")]
+    contexts = [stub_ctx(name, mcp_concurrency=1, mcp_busy_wait_seconds=0.01) for name in ("a", "b")]
 
     with app_client(contexts, monkeypatch) as c:
         held = {}
@@ -464,8 +466,8 @@ def test_gate_is_released_whatever_the_outcome(monkeypatch):
     monkeypatch.setattr(agent_tools, "count", boom)
     monkeypatch.setattr(agent_tools, "list_indexes", lambda ctx: {"indexes": []})
 
-    # one slot and no wait: a slot leaked by any call makes the next one busy
-    with app_client([stub_ctx("a", mcp_concurrency=1, mcp_busy_wait_seconds=0)], monkeypatch) as c:
+    # one slot and next to no wait: a slot leaked by any call makes the next one busy
+    with app_client([stub_ctx("a", mcp_concurrency=1, mcp_busy_wait_seconds=0.01)], monkeypatch) as c:
         assert _call(c, "query", {"index": "i", "keys": ["k"]})["isError"]
         assert _call(c, "count", {"index": "i", "keys": ["k"]})["isError"]
         assert not _call(c, "list_indexes", {})["isError"]
@@ -475,7 +477,7 @@ def test_gate_is_released_whatever_the_outcome(monkeypatch):
 # --- startup -----------------------------------------------------------------
 
 def test_concurrency_below_one_fails_startup(monkeypatch):
-    with pytest.raises(RuntimeError, match="BIOINDEX_MCP_CONCURRENCY must be at least 1"):
+    with pytest.raises(RuntimeError, match="BIOINDEX_MCP_CONCURRENCY must be a positive number"):
         with app_client([stub_ctx("a", mcp_concurrency=0)], monkeypatch):
             pass
 
@@ -484,6 +486,88 @@ def test_portals_disagreeing_on_a_process_setting_fail_startup(monkeypatch):
     with pytest.raises(RuntimeError, match="mcp_concurrency differs"):
         with app_client([stub_ctx("a"), stub_ctx("b", mcp_concurrency=3)], monkeypatch):
             pass
+
+
+SETTINGS = {
+    "mcp_scan_bytes": "BIOINDEX_MCP_SCAN_BYTES",
+    "mcp_scan_seconds": "BIOINDEX_MCP_SCAN_SECONDS",
+    "mcp_max_string": "BIOINDEX_MCP_MAX_STRING",
+    "mcp_max_result_bytes": "BIOINDEX_MCP_MAX_RESULT_BYTES",
+    "mcp_concurrency": "BIOINDEX_MCP_CONCURRENCY",
+    "mcp_busy_wait_seconds": "BIOINDEX_MCP_BUSY_WAIT_SECONDS",
+}
+
+
+def _configured_ctx(name, **settings):
+    """
+    A portal whose settings are parsed by the real Config, as they are from a
+    portal's yaml or the environment, with MCP on.
+    """
+    env = {
+        "BIOINDEX_S3_BUCKET": "test-bucket",
+        "BIOINDEX_RDS_INSTANCE": "test-instance",
+        "BIOINDEX_RDS_USERNAME": "user",
+        "BIOINDEX_RDS_PASSWORD": "pass",
+        "BIOINDEX_BIO_SCHEMA": "bio",
+        "BIOINDEX_MCP_ENABLED": "true",
+        **settings,
+    }
+
+    with patch("bioindex.lib.config.describe_rds_instance", return_value={"host": "h", "port": 3306, "name": "i"}):
+        config = Config.from_dict(env)
+
+    return PortalContext(name=name, config=config, engine=MagicMock(), indexes={})
+
+
+def test_a_portal_configured_the_real_way_starts(monkeypatch):
+    with app_client([_configured_ctx("a", BIOINDEX_MCP_SCAN_BYTES="1000")], monkeypatch) as c:
+        status, _ = rpc(c, "a", "tools/list")
+
+    assert status == 200
+
+
+def test_a_malformed_scan_budget_fails_startup(monkeypatch):
+    with pytest.raises(RuntimeError, match="BIOINDEX_MCP_SCAN_BYTES is not a number.*50MB"):
+        with app_client([_configured_ctx("a", BIOINDEX_MCP_SCAN_BYTES="50MB")], monkeypatch):
+            pass
+
+
+@pytest.mark.parametrize("name", SETTINGS.values())
+def test_every_malformed_mcp_setting_fails_startup_by_name(monkeypatch, name):
+    with pytest.raises(RuntimeError, match=f"{name} is not a number"):
+        with app_client([_configured_ctx("a", **{name: "lots"})], monkeypatch):
+            pass
+
+
+@pytest.mark.parametrize("name", SETTINGS.values())
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", ""])
+def test_every_mcp_setting_must_be_positive(monkeypatch, name, value):
+    # int() refuses nan and inf outright; float() takes them, and they are not positive numbers either
+    with pytest.raises(RuntimeError, match=name):
+        with app_client([_configured_ctx("a", **{name: value})], monkeypatch):
+            pass
+
+
+@pytest.mark.parametrize("attr", SETTINGS)
+def test_portals_must_agree_on_every_mcp_setting(monkeypatch, attr):
+    with pytest.raises(RuntimeError, match=f"{attr} differs"):
+        with app_client([stub_ctx("a"), stub_ctx("b", **{attr: DEFAULTS[attr] * 2})], monkeypatch):
+            pass
+
+
+def test_portals_disagreeing_on_the_result_limit_fail_startup(monkeypatch):
+    with pytest.raises(RuntimeError, match="mcp_max_result_bytes differs"):
+        with app_client([stub_ctx("a"), stub_ctx("b", mcp_max_result_bytes=1024)], monkeypatch):
+            pass
+
+
+def test_a_portal_without_mcp_has_no_say_in_the_mcp_settings(monkeypatch):
+    off = stub_ctx("off", mcp_enabled=False, mcp_max_result_bytes="junk", mcp_scan_seconds=-1)
+
+    with app_client([stub_ctx("a"), off], monkeypatch) as c:
+        status, _ = rpc(c, "a", "tools/list")
+
+    assert status == 200
 
 
 def test_no_opt_in_builds_nothing():

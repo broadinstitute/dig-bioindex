@@ -17,6 +17,7 @@ request.
 import decimal
 import functools
 import logging
+import math
 import time
 from typing import Annotated
 
@@ -49,6 +50,18 @@ Results are compact JSON; read the note, which says when a result is partial."""
 
 BUSY = 'bioindex is busy; retry in a few seconds'
 INTERNAL_ERROR = 'internal error; it has been logged'
+
+# The MCP settings, by the name each is set under. The portals of a process
+# share its gate, threads and memory, so they must agree on every one, though
+# the tools go on reading them from their own portal's config.
+PROCESS_SETTINGS = {
+    'mcp_scan_bytes': 'BIOINDEX_MCP_SCAN_BYTES',
+    'mcp_scan_seconds': 'BIOINDEX_MCP_SCAN_SECONDS',
+    'mcp_max_string': 'BIOINDEX_MCP_MAX_STRING',
+    'mcp_max_result_bytes': 'BIOINDEX_MCP_MAX_RESULT_BYTES',
+    'mcp_concurrency': 'BIOINDEX_MCP_CONCURRENCY',
+    'mcp_busy_wait_seconds': 'BIOINDEX_MCP_BUSY_WAIT_SECONDS',
+}
 
 # Every portal's app is served from the path the portal middleware leaves.
 # Stateless JSON: see the module docstring. The rebinding guard is off because
@@ -274,6 +287,29 @@ def build_portal_server(ctx, *, gate: anyio.Semaphore, busy_wait: float, export_
     return server
 
 
+def process_settings(configs) -> dict:
+    """
+    The MCP settings the portals of `configs` share, by attribute, each read
+    now so that a malformed value, one that is not a positive number, or one
+    the portals disagree on fails startup rather than the first call.
+    """
+    settings = {}
+
+    for attr, name in PROCESS_SETTINGS.items():
+        try:
+            value = common_setting(configs, attr)
+        except (TypeError, ValueError) as e:
+            raise RuntimeError(f'{name} is not a number: {e}') from e
+
+        # a zero budget, gate or limit would refuse every call; a bool is an int
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < math.inf:
+            raise RuntimeError(f'{name} must be a positive number; got {value!r}')
+
+        settings[attr] = value
+
+    return settings
+
+
 def build_mcp_apps(contexts, export_service=None):
     """
     An MCP server and its ASGI app for every portal that opted in, by name.
@@ -284,13 +320,9 @@ def build_mcp_apps(contexts, export_service=None):
     if not enabled:
         return {}
 
-    configs = [ctx.config for ctx in enabled]
-    concurrency = common_setting(configs, 'mcp_concurrency')
-    busy_wait = common_setting(configs, 'mcp_busy_wait_seconds')
-
-    # a gate of no slots would answer busy to every call
-    if concurrency < 1:
-        raise RuntimeError('BIOINDEX_MCP_CONCURRENCY must be at least 1')
+    settings = process_settings([ctx.config for ctx in enabled])
+    concurrency = settings['mcp_concurrency']
+    busy_wait = settings['mcp_busy_wait_seconds']
 
     # one per process, made here inside the lifespan so it is the serving loop's
     gate = anyio.Semaphore(concurrency, max_value=concurrency)

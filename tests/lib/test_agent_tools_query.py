@@ -255,6 +255,24 @@ def test_a_scan_that_runs_out_of_budget_says_so(ctx, fetched):
     assert out["rows"] == [["e", 1e-9], ["b", 0.01], ["d", 0.05]]
 
 
+def test_the_scan_budget_is_the_portals_bytes_and_seconds(ctx, fetched, monkeypatch):
+    ctx.config.mcp_scan_bytes = 12345
+    ctx.config.mcp_scan_seconds = 7.5
+    budgets = []
+    select = agent_tools.shape.select
+
+    def spy(reader, **kwargs):
+        budgets.append(kwargs["budget"])
+        return select(reader, **kwargs)
+
+    monkeypatch.setattr(agent_tools.shape, "select", spy)
+
+    agent_tools.query_index(ctx, "gene-finder", ["T2D"], order_by={"field": "p"})
+
+    [budget] = budgets
+    assert (budget.max_bytes, budget.max_seconds) == (12345, 7.5)
+
+
 def test_long_strings_are_cut_to_the_configured_length(ctx, fetched):
     fetched.sources = [[{"g": "x" * 50, "p": 1}]]
     ctx.config.mcp_max_string = 10
