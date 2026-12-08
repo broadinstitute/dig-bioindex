@@ -35,13 +35,14 @@ def stub_ctx(name, mcp_enabled=True, portal=None, **cfg):
                          indexes={}, portal=portal)
 
 
-def rpc(client, portal, method, params=None, headers=None):
+def rpc(client, portal, method, params=None, headers=None, query=None):
     message = {"jsonrpc": "2.0", "id": 1, "method": method}
     if params is not None:
         message["params"] = params
 
     response = client.post(
         f"/{portal}/mcp",
+        params=query,
         json=message,
         headers={"Accept": "application/json, text/event-stream", "Host": HOST, **(headers or {})},
     )

@@ -2,11 +2,13 @@
 The MCP endpoint end to end: JSON-RPC over the real app, through the portal
 middleware, gzip and CORS, with the tool functions underneath stubbed out.
 """
+import contextlib
 import datetime
 import decimal
 import json
 import logging
 import threading
+import types
 from unittest.mock import MagicMock, patch
 
 import anyio
@@ -16,10 +18,12 @@ from mcp.server.mcpserver import MCPServer
 
 import bioindex.api.mcp as mcp_api
 import bioindex.server as server
-from bioindex.lib import agent_tools, shape
+from bioindex.lib import agent_tools, auth, shape
 from bioindex.lib.config import Config
+from bioindex.lib.index import Index
 from bioindex.lib.portal_context import PortalContext
 from bioindex.log_config import JsonFormatter
+from tests.lib.fake_reader import make_reader
 
 from .helpers import DEFAULTS, HOST, app_client, rpc, stub_ctx
 
@@ -221,6 +225,73 @@ def test_malformed_dataset_limit_is_refused_before_any_read(monkeypatch, limit):
 
     assert result["isError"] is True
     assert not called
+
+
+# --- anonymity -----------------------------------------------------------------
+
+class _RestrictingPortal:
+    """
+    A portal database with one restriction, g = secret, that the user a token
+    belongs to is cleared of: asked with an email, it restricts nothing.
+    """
+
+    def __init__(self):
+        self.asked = []
+
+    @contextlib.contextmanager
+    def connect(self):
+        yield self
+
+    def execute(self, sql, *params):
+        self.asked.append(params)
+        return [] if params else [('{"g": ["secret"]}',)]
+
+    def dispose(self):
+        pass
+
+
+class _TokenInfo:
+    """
+    Google's answer for a valid token, so that a token which got through would
+    clear its holder of the restriction.
+    """
+    status_code = 200
+
+    def json(self):
+        return {"email": "cleared@example.org"}
+
+
+def test_a_token_sent_to_the_mcp_endpoint_never_lifts_a_restriction(monkeypatch):
+    portal = _RestrictingPortal()
+    verified = []
+    monkeypatch.setattr(auth.requests, "get", lambda url, *a, **k: verified.append(url) or _TokenInfo())
+
+    # the test means something only if a token that got through would show the secret
+    with_token = types.SimpleNamespace(headers={"x-bioindex-access-token": "tok"}, query_params={})
+    assert auth.restricted_keywords(portal, with_token) == {}
+    verified.clear()
+    portal.asked.clear()
+
+    def fetch(config, engine, index, keys, restricted=None, **rest):
+        return make_reader(monkeypatch, [[{"g": "public-1"}, {"g": "secret"}], [{"g": "public-2"}]],
+                           restricted=restricted)
+
+    monkeypatch.setattr(agent_tools.query, "fetch", fetch)
+    ctx = stub_ctx("a", portal=portal)
+    ctx.indexes = {("gene-finder", 1): Index("gene-finder", "GeneFinder", "finder/", "phenotype",
+                                             datetime.datetime(2026, 1, 1), False)}
+
+    with app_client([ctx], monkeypatch) as c:
+        status, body = rpc(c, "a", "tools/call", {"name": "query", "arguments": {"index": "gene-finder", "keys": ["T2D"]}},
+                           headers={"x-bioindex-access-token": "tok"}, query={"access_token": "tok"})
+
+    assert status == 200 and body["result"]["isError"] is False
+    out = json.loads(_text(body["result"]))
+    assert out["rows"] == [["public-1"], ["public-2"]]
+
+    # asked as an anonymous reader, and the token was never even checked
+    assert portal.asked == [()]
+    assert verified == []
 
 
 # --- failures ----------------------------------------------------------------
