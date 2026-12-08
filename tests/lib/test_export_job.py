@@ -330,6 +330,32 @@ def test_job_deletes_a_stale_error_on_success(job, store):
     assert store.exists(keys.manifest)
 
 
+def test_job_that_cannot_delete_a_stale_error_still_succeeds(job, store, monkeypatch, caplog):
+    # the export is published once its manifest is written; what follows is tidying
+    spec = _spec(keys=None)
+    keys = _keys(spec)
+    store.write_json(keys.error, {'reason': 'export failed'})
+    delete = LocalExportStore.delete
+
+    def refuse_the_error(self, key):
+        if key == keys.error:
+            raise OSError('permission denied')
+        return delete(self, key)
+
+    monkeypatch.setattr(LocalExportStore, 'delete', refuse_the_error)
+
+    with caplog.at_level(logging.WARNING, logger='bioindex.lib.exports'):
+        assert _run(_claim(store, spec)) == 0
+
+    assert store.read_json(keys.manifest)['rows'] == 9
+    assert store.exists(keys.data('gene-finder'))
+    assert store.exists(keys.spec)
+    record, = [r for r in caplog.records if r.name == 'bioindex.lib.exports' and r.levelno >= logging.WARNING]
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == f'export {spec.export_id} is published, but its stale {keys.error} was not deleted'
+    assert isinstance(record.exc_info[1], OSError)
+
+
 def test_job_leaves_its_claim_for_the_service_to_drop(job, store):
     # the service drops a claim whose job succeeded, once it has the manifest
     spec = _spec(keys=None)

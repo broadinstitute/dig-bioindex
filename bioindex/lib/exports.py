@@ -771,8 +771,14 @@ def run_export(spec: ExportSpec, ctx, store: ExportStore, prefix: str, restricte
     }
     store.write_json(keys.manifest, manifest)
 
-    # a failure left by an earlier attempt, which Batch retries, is not this one's
-    store.delete(keys.error)
+    # A failure left by an earlier attempt, which Batch retries, is not this
+    # one's. The export is published now, so not deleting it is not a reason
+    # to fail the job: a manifest is read before an error, so it is never seen.
+    try:
+        store.delete(keys.error)
+    except Exception:
+        log.warning('export %s is published, but its stale %s was not deleted', spec.export_id, keys.error,
+                    exc_info=True)
 
     return manifest
 
