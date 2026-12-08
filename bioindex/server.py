@@ -23,7 +23,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.routing import Route
 
 pymysql.install_as_MySQLdb()
 
@@ -144,8 +143,9 @@ app.include_router(enrichr.router, prefix='/api/enrichr', tags=['enrichr'])
 app.include_router(health.router, tags=['health'])
 
 # /<portal>/mcp. The dispatcher is a plain ASGI app, so the route hands it the
-# request as it is, and the MCP app sees the /mcp path it expects.
-app.router.routes.append(Route('/mcp', endpoint=mcp_dispatcher, methods=['GET', 'POST', 'DELETE']))
+# request as it is, and the MCP app sees the /mcp path it expects. add_route,
+# not app.router.routes: FastAPI treats that list as internal since 0.137.
+app.add_route('/mcp', mcp_dispatcher, methods=['GET', 'POST', 'DELETE'])
 
 # enable cross-origin resource sharing
 app.add_middleware(
