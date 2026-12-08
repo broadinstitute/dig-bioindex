@@ -15,6 +15,7 @@ from ..lib.auth import restricted_keywords
 from ..lib.generation import index_generation
 from ..lib.utils import nonce, profile, profile_async
 from ..middleware.portal import get_portal_ctx
+from .responses import ORJSONResponse
 
 # create flask app; this will load .env
 router = fastapi.APIRouter()
@@ -37,7 +38,7 @@ def _load_indexes(ctx):
     return dict(((i.name, int(i.schema.arity)), i) for i in indexes)
 
 
-@router.get('/indexes', response_class=fastapi.responses.ORJSONResponse)
+@router.get('/indexes', response_class=ORJSONResponse)
 async def api_list_indexes(req: fastapi.Request):
     """
     Return all queryable indexes. This also refreshes the internal
@@ -70,7 +71,7 @@ async def api_list_indexes(req: fastapi.Request):
     }
 
 
-@router.get('/match/{index}', response_class=fastapi.responses.ORJSONResponse)
+@router.get('/match/{index}', response_class=ORJSONResponse)
 async def api_match(index: str, req: fastapi.Request, q: str, limit: int = None):
     """
     Return all the unique keys for a value-indexed table.
@@ -90,7 +91,7 @@ async def api_match(index: str, req: fastapi.Request, q: str, limit: int = None)
         raise fastapi.HTTPException(status_code=400, detail=str(e))
 
 
-@router.get('/count/{index}', response_class=fastapi.responses.ORJSONResponse)
+@router.get('/count/{index}', response_class=ORJSONResponse)
 async def api_count_index(index: str, req: fastapi.Request, q: str = None):
     """
     Query the database and estimate how many records will be returned.
@@ -120,7 +121,7 @@ async def api_count_index(index: str, req: fastapi.Request, q: str = None):
         raise fastapi.HTTPException(status_code=400, detail=str(e))
 
 
-@router.get('/keys/{index}/{arity}', response_class=fastapi.responses.ORJSONResponse)
+@router.get('/keys/{index}/{arity}', response_class=ORJSONResponse)
 async def api_keys_index(index: str, arity: int, req: fastapi.Request, columns: str = None):
     """
     Query the database and return all non-locus keys.
@@ -148,7 +149,7 @@ async def api_keys_index(index: str, arity: int, req: fastapi.Request, columns: 
         raise fastapi.HTTPException(status_code=400, detail=str(e))
 
 
-@router.get('/varIdLookup/{rsid}', response_class=fastapi.responses.ORJSONResponse)
+@router.get('/varIdLookup/{rsid}', response_class=ORJSONResponse)
 async def api_lookup_variant_for_rs_id(rsid: str, req: fastapi.Request):
     """
     Lookup the variant ID for a given rsID.
@@ -172,7 +173,7 @@ async def api_lookup_variant_for_rs_id(rsid: str, req: fastapi.Request):
     }
 
 
-@router.get('/query/{index}', response_class=fastapi.responses.ORJSONResponse)
+@router.get('/query/{index}', response_class=ORJSONResponse)
 async def api_query_index(index: str, q: str, req: fastapi.Request, fmt='row', limit: int = None):
     """
     Query the database for records matching the query parameter and
@@ -228,7 +229,7 @@ async def api_schema(req: fastapi.Request):
     return graphql.utilities.print_schema(ctx.gql_schema)
 
 
-@router.post('/query', response_class=fastapi.responses.ORJSONResponse)
+@router.post('/query', response_class=ORJSONResponse)
 async def api_query_gql(req: fastapi.Request):
     """
     Treat the body of the POST as a GraphQL query to be resolved.
@@ -302,7 +303,7 @@ async def api_test_index(index: str, q: str, req: fastapi.Request):
         raise fastapi.HTTPException(status_code=400, detail=str(e))
 
 
-@router.get('/cont', response_class=fastapi.responses.ORJSONResponse)
+@router.get('/cont', response_class=ORJSONResponse)
 async def api_cont(token: str, req: fastapi.Request):
     """
     Decode a signed continuation token and resume the paginated query.
