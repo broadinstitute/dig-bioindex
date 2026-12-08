@@ -298,7 +298,7 @@ def test_a_service_does_not_outlive_its_app(monkeypatch):
     # after building the service must not leave it for the next app
     service = FakeExportService(READY)
 
-    with pytest.raises(RuntimeError, match="BIOINDEX_MCP_CONCURRENCY must be at least 1"):
+    with pytest.raises(RuntimeError, match="BIOINDEX_MCP_CONCURRENCY must be a positive number"):
         with exporting([stub_ctx("a", exports_enabled=True, mcp_concurrency=0)], monkeypatch, service):
             pass
 
