@@ -353,11 +353,13 @@ class ExportService:
     def _published(self, paths, restrictions):
         """
         The answer for an export whose manifest is there, ready or failed as
-        `_ready` has it, or None when there is no manifest, or none whose data
-        object is there to hand out. A manifest can outlive its data (an
-        object expired or deleted), and would then hand out a url to nothing.
-        It is deleted, and with it the claim of the finished job that made it,
-        so the export is as if it had never been made, and can be made again.
+        `_ready` has it, or None when there is no manifest, or one made under
+        `restrictions` whose data object is gone. Such a manifest can outlive
+        its data (an object expired or deleted), and would then hand out a url
+        to nothing. It is deleted, and with it the claim of the finished job
+        that made it, so the export is as if it had never been made, and can
+        be made again. A manifest made under other restrictions is never
+        tidied, whether or not its data is there: it is answered as failed.
         """
         manifest = self.store.read_json(paths.manifest)
         if manifest is None:
@@ -521,9 +523,12 @@ def _made_under(manifest, restrictions) -> bool:
     """
     Whether a manifest says its file was made under `restrictions`. One that
     does not say, as a job that predates the field wrote none, cannot be shown
-    to have been, and is taken not to have been.
+    to have been, and is taken not to have been. A `restrictions` that is not
+    a fingerprint matches no manifest: one with no field reads as None, so a
+    caller that lost the fingerprint, and passed None, would otherwise find
+    every such manifest current.
     """
-    return manifest.get('restrictions') == restrictions
+    return isinstance(restrictions, str) and manifest.get('restrictions') == restrictions
 
 
 _INT64 = range(-2 ** 63, 2 ** 63)

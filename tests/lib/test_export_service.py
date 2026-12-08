@@ -692,6 +692,55 @@ def test_lost_create_race_reads_winner(ctx, fetched, runner, budget, clock, tmp_
     assert store.read_json(_keys(spec.export_id).spec) == winner
 
 
+def _race_to_a_finished_job(runner, budget, clock, tmp_path, keyless=False):
+    """
+    A service whose request loses the claim to a request whose job has already
+    succeeded. The manifest is not there for the request's own look, only once
+    the winner's job is asked about, as it is when the job finishes meanwhile.
+    Returns the spec, the service, the store, and a list that gets what the
+    store held once the manifest was there.
+    """
+    spec = _spec()
+    winner = {'spec': spec.to_json(), 'created_at': clock.now, 'job_id': 'winner-job'}
+    store = _RacingStore(str(tmp_path / 'store'), winner)
+    runner.states['winner-job'] = ('succeeded', None)
+    held = []
+
+    def finish(ref):
+        _publish(store, spec)
+        if keyless:
+            _rewrite_manifest(store, spec, restrictions=None)
+        held.append(_stored(tmp_path))
+
+    runner.on_status = finish
+    return spec, _service(store, runner, budget, clock), store, held
+
+
+def test_lost_create_race_to_a_finished_job_serves_what_was_made_under_the_current_restrictions(
+        ctx, fetched, runner, budget, clock, tmp_path):
+    spec, service, store, held = _race_to_a_finished_job(runner, budget, clock, tmp_path)
+
+    out = _request(service, ctx)
+
+    assert out['status'] == 'ready'
+    assert out['export_id'] == spec.export_id
+    assert out['url'] == store.signed_url(_keys(spec.export_id).data('gene-finder'), URL_TTL)[0]
+    assert runner.submitted == [] and budget.used_today() == 0
+
+
+def test_lost_create_race_to_a_finished_job_whose_manifest_names_no_restrictions_serves_nothing(
+        ctx, fetched, runner, budget, clock, tmp_path):
+    spec, service, store, held = _race_to_a_finished_job(runner, budget, clock, tmp_path, keyless=True)
+
+    out = _request(service, ctx)
+
+    assert out == _changed(spec)
+    # nothing was written, deleted or dropped on the way, and the winner's claim is as it was
+    assert _stored(tmp_path) == held[0]
+    assert store.read_json(_keys(spec.export_id).spec)['job_id'] == 'winner-job'
+    assert runner.submitted == [] and budget.used_today() == 0
+
+
 def test_lost_create_race_to_an_unsubmitted_winner_is_pending(ctx, fetched, runner, budget, clock, tmp_path):
     spec = _spec()
     store = _RacingStore(str(tmp_path / 'store'), {'spec': spec.to_json(), 'created_at': clock.now})
@@ -974,6 +1023,22 @@ def test_status_reads_the_restrictions_once(service, ctx, store, runner, monkeyp
     assert service.status(ctx, spec.export_id)['status'] == 'ready'
 
     assert asked == [ctx]
+
+
+@pytest.mark.parametrize('manifest', [{}, {'restrictions': None}, {'restrictions': 'abc'}],
+                         ids=['no field', 'a null field', 'a fingerprint'])
+@pytest.mark.parametrize('current', [None, 0, b'abc'], ids=['None', '0', 'bytes'])
+def test_nothing_was_made_under_a_current_fingerprint_that_is_not_one(manifest, current):
+    # a caller that forgot to pass the fingerprint, or passed None, must fail
+    # closed: None is what a manifest with no field reads as, so equality alone
+    # would take every such manifest for current
+    assert exports._made_under(manifest, current) is False
+
+
+def test_a_manifest_was_made_under_the_fingerprint_it_names_and_no_other():
+    assert exports._made_under({'restrictions': 'abc'}, 'abc') is True
+    assert exports._made_under({'restrictions': 'abc'}, 'abd') is False
+    assert exports._made_under({}, 'abc') is False
 
 
 # --- whole-index exports ------------------------------------------------------
