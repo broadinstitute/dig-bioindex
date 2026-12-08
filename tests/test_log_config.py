@@ -89,6 +89,27 @@ def test_config_is_usable_by_dictconfig():
     assert logging.getLogger("uvicorn.access").level == logging.WARNING
 
 
+def test_mcp_sdk_logs_only_warnings_but_tool_lines_still_get_through(capsys):
+    # the SDK says "Terminating session" at INFO on every stateless request;
+    # bioindex.mcp is a different tree, so the per-call tool line is untouched
+    logging.config.dictConfig(LOGGING_CONFIG)
+
+    assert logging.getLogger("mcp").level == logging.WARNING
+    assert not logging.getLogger("mcp.server.streamable_http").isEnabledFor(logging.INFO)
+    assert logging.getLogger("bioindex.mcp").isEnabledFor(logging.INFO)
+
+    logging.getLogger("mcp.server.streamable_http").info("Terminating session: None")
+    logging.getLogger("mcp.server.mcpserver.server").error("a crash in the SDK itself")
+    logging.getLogger("bioindex.mcp").info("tool", extra={"tool": "query", "outcome": "ok"})
+
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [(line["logger"], line["msg"]) for line in lines] == [
+        ("mcp.server.mcpserver.server", "a crash in the SDK itself"),
+        ("bioindex.mcp", "tool"),
+    ]
+    assert lines[1]["tool"] == "query"
+
+
 @pytest.fixture(autouse=True)
 def _restore_logging():
     yield

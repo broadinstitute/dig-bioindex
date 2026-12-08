@@ -10,6 +10,7 @@ import types
 
 import orjson
 
+import bioindex.lib.reader as reader_module
 from bioindex.lib.reader import RecordReader, RecordSource
 
 # Bodies live at module level, under keys no two readers share, so a test can
@@ -50,3 +51,21 @@ def make_reader(monkeypatch, sources: list[list[dict]], **reader_args) -> Record
     index = types.SimpleNamespace(compressed=False)
 
     return RecordReader(config, record_sources, index, **reader_args)
+
+
+def fail_source(monkeypatch, reader: RecordReader, source_index: int, failure) -> str:
+    """
+    Make reading one of the reader's sources fail, and leave the others as they
+    are. `failure` is given the source's lines and returns what the read hands
+    back, so it can raise at once, return None as a missing object does, or
+    return an iterator that raises partway. Returns the failing source's key.
+    """
+    bad = reader.sources[source_index].key
+    healthy = reader_module.read_lined_object
+
+    def read(bucket, key, offset=0, length=None):
+        lines = healthy(bucket, key, offset=offset, length=length)
+        return failure(lines) if key == bad else lines
+
+    monkeypatch.setattr("bioindex.lib.reader.read_lined_object", read)
+    return bad
