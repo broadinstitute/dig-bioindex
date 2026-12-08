@@ -22,6 +22,7 @@ import pytest
 from click.testing import CliRunner
 
 from bioindex.lib import exports
+from bioindex.lib.agent_tools import restrictions_fingerprint
 from bioindex.lib.config import Config
 from bioindex.lib.export_budget import LocalBudget
 from bioindex.lib.export_store import LocalExportStore
@@ -67,9 +68,11 @@ def _indexes():
     }
 
 
-def _spec(index='gene-finder', arity=1, keys=('T2D',), fields=None, where=None, generation=GENERATION):
+def _spec(index='gene-finder', arity=1, keys=('T2D',), fields=None, where=None, generation=GENERATION,
+          restricted=None):
+    # job_ctx has no portal database, so nothing is restricted unless a test says so
     return ExportSpec(portal='p', index=index, arity=arity, keys=keys, fields=fields, where=where,
-                      generation=generation)
+                      generation=generation, restrictions=restrictions_fingerprint(restricted))
 
 
 def _keys(spec):
@@ -280,11 +283,14 @@ def test_job_clips_the_preview_but_never_the_data(job, store, fetched):
 
 def test_job_applies_restrictions(job, store, fetched, monkeypatch):
     restricted = {'g': {'b', 'e'}}
-    monkeypatch.setattr(exports, 'anonymous_restrictions', lambda ctx: restricted)
-    spec = _spec(keys=None)
+    asked = []
+    monkeypatch.setattr(exports, 'anonymous_restrictions', lambda ctx: asked.append(ctx) or restricted)
+    spec = _spec(keys=None, restricted=restricted)
 
     assert _run(_claim(store, spec)) == 0
 
+    # the restrictions it checked against the spec are the ones it read with
+    assert asked == [job.ctx]
     (kind, args, kwargs), = fetched.calls
     assert kwargs['restricted'] is restricted
     rows = _rows(store, _keys(spec).data('gene-finder'))
@@ -366,6 +372,25 @@ def test_job_refuses_when_generation_changed(job, store, fetched):
     assert not store.exists(keys.data('gene-finder'))
     assert not store.exists(keys.manifest)
     # it never started reading
+    assert fetched.calls == []
+
+
+@pytest.mark.parametrize('asked_with, now', [
+    (None, {'g': {'b'}}),             # a keyword restricted since the request
+    ({'g': {'b'}}, None),             # a restriction lifted since the request
+    ({'g': {'b'}}, {'g': {'b', 'e'}}),
+])
+def test_job_refuses_when_the_restrictions_changed(job, store, fetched, monkeypatch, asked_with, now):
+    monkeypatch.setattr(exports, 'anonymous_restrictions', lambda ctx: now)
+    spec = _spec(keys=None, restricted=asked_with)
+    keys = _keys(spec)
+
+    assert _run(_claim(store, spec)) == 3
+
+    assert store.read_json(keys.error) == {'reason': "the portal's restrictions changed; request the export again"}
+    assert not store.exists(keys.spec)
+    assert not store.exists(keys.data('gene-finder'))
+    assert not store.exists(keys.manifest)
     assert fetched.calls == []
 
 
@@ -554,7 +579,7 @@ def test_job_refuses_a_spec_that_is_not_where_its_export_lives(job, store, caplo
 
 def test_job_refuses_a_spec_for_a_portal_that_would_escape(job, store):
     spec = ExportSpec(portal='../other', index='gene-finder', arity=1, keys=None, fields=None, where=None,
-                      generation=GENERATION)
+                      generation=GENERATION, restrictions=restrictions_fingerprint(None))
     key = f'{PREFIX}/p/{spec.export_id}/spec.json'
     store.write_json(key, {'spec': spec.to_json(), 'created_at': 1.0})
     before = _files(store)

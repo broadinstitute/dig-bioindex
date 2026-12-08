@@ -25,7 +25,7 @@ import orjson
 
 from . import query, shape
 from .agent_tools import (ToolInputError, _close, _input_errors, _load_indexes, anonymous_restrictions,
-                          resolve_index)
+                          resolve_index, restrictions_fingerprint)
 from .config import Config, common_setting
 from .export_budget import ExportBudget, make_budget
 from .export_runner import ExportRunner, make_runner
@@ -61,6 +61,7 @@ JOB_FAILED = "export failed"
 JOB_LEFT_NO_RESULT = "the export job finished without a result; request it again"
 NEVER_STARTED = "the export was never started; request it again"
 INDEX_REBUILT = "index was rebuilt; request the export again"
+RESTRICTIONS_CHANGED = "the portal's restrictions changed; request the export again"
 
 # What the job's process exits with, which is all a runner can tell of it. A
 # refusal is the job declining to run, not failing, and a retry would only
@@ -105,7 +106,9 @@ class ExportSpec:
     """
     Everything that determines the bytes of an export. The id is derived from
     it, so identical requests share one cached file; the index generation is
-    part of the identity so a rebuilt index never serves a stale export.
+    part of the identity so a rebuilt index never serves a stale export, and
+    the fingerprint of what an anonymous reader may not see is too, so a
+    keyword restricted without a rebuild never serves a file made before it.
 
     keys, fields and where are None for "not restricted", which is a different
     export from an empty selection and must never share its id.
@@ -117,6 +120,7 @@ class ExportSpec:
     fields: tuple[str, ...] | None
     where: tuple[dict, ...] | None
     generation: str
+    restrictions: str
     format: str = 'jsonl.gz'
 
     @property
@@ -125,7 +129,7 @@ class ExportSpec:
         # ("a", "b") differ; sorted keys make a clause's field order irrelevant
         # while keys/where order, which the caller chose, stays significant
         identity = [self.portal, self.index, self.arity, self.keys, self.fields,
-                    self.where, self.format, self.generation]
+                    self.where, self.format, self.generation, self.restrictions]
         digest = hashlib.sha256(orjson.dumps(identity, option=orjson.OPT_SORT_KEYS))
         return digest.hexdigest()[:24]
 
@@ -138,6 +142,7 @@ class ExportSpec:
             'fields': None if self.fields is None else list(self.fields),
             'where': None if self.where is None else [dict(clause) for clause in self.where],
             'generation': self.generation,
+            'restrictions': self.restrictions,
             'format': self.format,
         }
 
@@ -246,6 +251,7 @@ class ExportService:
             fields=None if fields is None else tuple(fields),
             where=None if where is None else tuple(dict(clause) for clause in where),
             generation=index_generation(ctx.engine, index),
+            restrictions=restrictions_fingerprint(anonymous_restrictions(ctx)),
         )
         export_id = spec.export_id
         paths = ExportKeys(self.prefix, ctx.name, export_id)
@@ -564,11 +570,9 @@ def load_job_context(portal: str):
     raise RuntimeError(f"portal '{portal}' is not defined for env '{env}' in '{config_dir}'")
 
 
-def _open_reader(ctx, spec, found):
+def _open_reader(ctx, spec, found, restricted):
     # exports are always anonymous: a file is shared by everyone who asks for
     # the same export, so it can hold nothing a caller's identity would hide
-    restricted = anonymous_restrictions(ctx)
-
     if spec.keys is None:
         return query.fetch_all(ctx.config, found, restricted=restricted)
 
@@ -587,18 +591,19 @@ def _project(record: dict, fields: tuple[str, ...] | None) -> dict:
     return {name: record[name] for name in fields if name in record}
 
 
-def run_export(spec: ExportSpec, ctx, store: ExportStore, prefix: str) -> dict:
+def run_export(spec: ExportSpec, ctx, store: ExportStore, prefix: str, restricted) -> dict:
     """
-    Stream the export's records into its data object, then write its manifest
-    and return it. The manifest comes last, because it is what says the data
-    object is there: a reader that finds one finds the other.
+    Stream the export's records, less those `restricted` hides, into its data
+    object, then write its manifest and return it. The manifest comes last,
+    because it is what says the data object is there: a reader that finds one
+    finds the other.
     """
     keys = ExportKeys(prefix, spec.portal, spec.export_id)
     data_key = keys.data(spec.index)
 
     found = resolve_index(ctx, spec.index, spec.arity)
     matches = shape.compile_where(None if spec.where is None else [dict(clause) for clause in spec.where])
-    reader = _open_reader(ctx, spec, found)
+    reader = _open_reader(ctx, spec, found, restricted)
 
     rows = 0
     fields: dict[str, None] = {}  # an ordered set: the rows' fields, in the order first seen
@@ -702,7 +707,7 @@ def _open_claim(spec_uri: str):
     return settings, store, spec, keys
 
 
-def _refusal(ctx, spec):
+def _refusal(ctx, spec, restricted):
     """
     Why the job must not run this export, with the exit code that says so, or
     None when it may.
@@ -712,6 +717,11 @@ def _refusal(ctx, spec):
 
     if index_generation(ctx.engine, spec.index) != spec.generation:
         return INDEX_REBUILT, EXIT_REBUILT
+
+    # the file is shared under an id that names the restrictions it was asked
+    # for, so it must not be made under any others
+    if restrictions_fingerprint(restricted) != spec.restrictions:
+        return RESTRICTIONS_CHANGED, EXIT_REBUILT
 
     return None
 
@@ -747,9 +757,11 @@ def run_export_job(spec_uri: str) -> int:
 
     try:
         ctx = load_job_context(spec.portal)
-        refusal = _refusal(ctx, spec)
+        # read once, so the restrictions checked are the ones the file is made with
+        restricted = anonymous_restrictions(ctx)
+        refusal = _refusal(ctx, spec, restricted)
         if refusal is None:
-            manifest = run_export(spec, ctx, store, settings.export_prefix)
+            manifest = run_export(spec, ctx, store, settings.export_prefix, restricted)
             log.info('export %s published %d rows (%d bytes)', spec.export_id, manifest['rows'], manifest['bytes'])
             return EXIT_OK
     except Exception:

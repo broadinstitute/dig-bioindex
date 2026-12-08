@@ -4,6 +4,7 @@ import orjson
 import pytest
 from unittest.mock import patch
 
+from bioindex.lib.agent_tools import restrictions_fingerprint
 from bioindex.lib.config import Config
 from bioindex.lib.exports import ExportKeys, ExportSpec
 
@@ -24,9 +25,14 @@ def _make(extra=None):
         return Config.from_dict(d)
 
 
+# the fingerprint of no restrictions at all
+UNRESTRICTED = restrictions_fingerprint(None)
+
+
 def _spec(**changes):
     base = dict(portal='main', index='gene-finder', arity=1, keys=('PCSK9',), fields=('gene', 'pValue'),
-                where=({'field': 'pValue', 'op': '<', 'value': 0.05},), generation='g1')
+                where=({'field': 'pValue', 'op': '<', 'value': 0.05},), generation='g1',
+                restrictions=UNRESTRICTED)
     base.update(changes)
     return ExportSpec(**base)
 
@@ -40,12 +46,20 @@ def test_export_id_is_stable():
 
 def test_export_id_layout_is_pinned():
     # the id names a cached file, so changing how it is derived orphans every
-    # existing export; this value was computed independently with stdlib json
-    assert _spec().export_id == 'c2af23574921ff1c5d323391'
+    # existing export; this value was computed independently with stdlib json,
+    # with the restrictions fingerprint appended to the identity list
+    assert UNRESTRICTED == '4f53cda18c2baa0c'
+    assert _spec().export_id == '5d3e7623e45510e78565a623'
 
 
 def test_export_id_changes_with_generation():
     assert _spec(generation='g1').export_id != _spec(generation='g2').export_id
+
+
+def test_export_id_changes_with_restrictions():
+    # a keyword restricted without a rebuild must not keep serving a file made before it
+    restricted = restrictions_fingerprint({'phenotype': {'secret'}})
+    assert _spec(restrictions=UNRESTRICTED).export_id != _spec(restrictions=restricted).export_id
 
 
 def test_export_id_does_not_join_keys():
@@ -76,9 +90,10 @@ def test_format_is_part_of_the_identity():
 
 
 def test_spec_round_trips_json():
-    spec = _spec(keys=('a', 'b'))
+    spec = _spec(keys=('a', 'b'), restrictions=restrictions_fingerprint({'g': {'x'}}))
     wire = orjson.loads(orjson.dumps(spec.to_json()))
     back = ExportSpec.from_json(wire)
+    assert wire['restrictions'] == spec.restrictions
     assert back == spec
     assert back.export_id == spec.export_id
     assert isinstance(back.keys, tuple) and isinstance(back.fields, tuple)
@@ -106,10 +121,11 @@ def test_from_json_rejects_unknown_keys():
         ExportSpec.from_json(wire)
 
 
-def test_from_json_rejects_missing_keys():
+@pytest.mark.parametrize('field', ['generation', 'restrictions'])
+def test_from_json_rejects_missing_keys(field):
     wire = _spec().to_json()
-    del wire['generation']
-    with pytest.raises(ValueError, match="generation"):
+    del wire[field]
+    with pytest.raises(ValueError, match=field):
         ExportSpec.from_json(wire)
 
 

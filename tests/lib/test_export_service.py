@@ -17,7 +17,7 @@ import botocore.exceptions
 import pytest
 
 from bioindex.lib import agent_tools, exports
-from bioindex.lib.agent_tools import ToolInputError
+from bioindex.lib.agent_tools import ToolInputError, restrictions_fingerprint
 from bioindex.lib.config import Config
 from bioindex.lib.export_budget import LocalBudget
 from bioindex.lib.export_runner import LocalRunner
@@ -173,9 +173,9 @@ def service(store, runner, budget, clock, fetched):
     return _service(store, runner, budget, clock)
 
 
-def _spec(index='gene-finder', arity=1, keys=('T2D',), fields=None, where=None):
+def _spec(index='gene-finder', arity=1, keys=('T2D',), fields=None, where=None, restricted=None):
     return ExportSpec(portal='p', index=index, arity=arity, keys=keys, fields=fields, where=where,
-                      generation=GENERATION)
+                      generation=GENERATION, restrictions=restrictions_fingerprint(restricted))
 
 
 def _keys(export_id):
@@ -651,6 +651,32 @@ def test_spec_carries_fields_where_and_generation(service, ctx, store):
     spec = _spec(fields=('g', 'p'), where=tuple(where))
     assert out['export_id'] == spec.export_id
     assert ExportSpec.from_json(store.read_json(_keys(spec.export_id).spec)['spec']) == spec
+
+
+def test_spec_carries_the_fingerprint_of_the_anonymous_restrictions(service, ctx, store, monkeypatch):
+    restricted = {'g': {'secret'}}
+    asked = []
+    monkeypatch.setattr(exports, 'anonymous_restrictions', lambda c: asked.append(c) or restricted)
+
+    out = _request(service, ctx)
+
+    spec = _spec(restricted=restricted)
+    assert asked == [ctx]
+    assert out['export_id'] == spec.export_id != _spec().export_id
+    assert ExportSpec.from_json(store.read_json(_keys(spec.export_id).spec)['spec']) == spec
+
+
+def test_a_file_made_before_a_restriction_is_not_served_after_it(service, ctx, store, runner, monkeypatch):
+    # published while nothing was restricted
+    _publish(store, _spec())
+    assert _request(service, ctx)['status'] == 'ready'
+
+    monkeypatch.setattr(exports, 'anonymous_restrictions', lambda c: {'g': {'secret'}})
+    out = _request(service, ctx)
+
+    # a different export, made afresh with the restriction applied
+    assert out == {'export_id': _spec(restricted={'g': {'secret'}}).export_id, 'status': 'pending'}
+    assert len(runner.submitted) == 1
 
 
 # --- whole-index exports ------------------------------------------------------
