@@ -917,6 +917,54 @@ def test_status_follows_the_job(service, ctx, runner):
     assert len(runner.submitted) == 1
 
 
+@pytest.mark.parametrize('state, runner_reason, expected', [
+    # killed before it could write why, as an out-of-memory job is
+    ('failed', 'OutOfMemoryError: Container killed due to memory usage',
+     'OutOfMemoryError: Container killed due to memory usage'),
+    ('failed', None, 'export failed'),
+    ('unknown', None, 'export failed'),
+    ('succeeded', None, 'the export job finished without a result; request it again'),
+])
+def test_a_failure_status_reported_stays_failed(service, ctx, store, runner, clock, state, runner_reason, expected):
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = (state, runner_reason)
+    clock.now += 60
+    failed = {'export_id': spec.export_id, 'status': 'failed', 'reason': expected}
+
+    assert service.status(ctx, spec.export_id) == failed
+
+    # the claim is gone, but what became of it is kept, as the job keeps its own account
+    assert not store.exists(_keys(spec.export_id).spec)
+    assert store.read_json(_keys(spec.export_id).error) == {'reason': expected}
+    assert service.status(ctx, spec.export_id) == failed
+    assert service.status(ctx, spec.export_id) == failed
+
+
+def test_a_failure_the_job_wrote_down_is_left_as_it_wrote_it(service, ctx, store, runner):
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('failed', 'exit 1')
+    written = {'reason': 'index was rebuilt; request the export again', 'detail': 'kept'}
+    store.write_json(_keys(spec.export_id).error, written)
+
+    assert service.status(ctx, spec.export_id)['reason'] == written['reason']
+    assert store.read_json(_keys(spec.export_id).error) == written
+
+
+def test_a_failure_reported_is_cleared_by_the_next_claim(service, ctx, store, runner):
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('failed', 'exit 1')
+    assert service.status(ctx, spec.export_id)['status'] == 'failed'
+
+    assert _request(service, ctx) == {'export_id': spec.export_id, 'status': 'pending'}
+
+    assert not store.exists(_keys(spec.export_id).error)
+    assert service.status(ctx, spec.export_id) == {'export_id': spec.export_id, 'status': 'pending'}
+    assert len(runner.submitted) == 2
+
+
 def test_status_reports_an_error_file_without_a_spec(service, ctx, store):
     # the job refused the export, wrote why, and dropped the claim itself
     export_id = _spec().export_id

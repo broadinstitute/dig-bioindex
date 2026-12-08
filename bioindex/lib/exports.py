@@ -411,13 +411,31 @@ class ExportService:
             if manifest is not None:
                 return self._ready(export_id, manifest)
 
-            self._drop_claim(paths, claim)
-            return _failed(export_id, JOB_LEFT_NO_RESULT)
+            return self._fail_claim(export_id, paths, claim, JOB_LEFT_NO_RESULT)
 
-        # failed, or lost: the job's own account of why beats the runner's.
-        # Dropping the claim is what lets the next request try again.
+        # failed, or lost: the job's own account of why beats the runner's
         error = self.store.read_json(paths.error)
-        reason = (error or {}).get('reason') or reason or JOB_FAILED
+        if error is not None:
+            self._drop_claim(paths, claim)
+            return _failed(export_id, error.get('reason') or reason or JOB_FAILED)
+
+        return self._fail_claim(export_id, paths, claim, reason or JOB_FAILED)
+
+    def _fail_claim(self, export_id, paths, claim, reason):
+        """
+        Fail an export whose job wrote no account of why (killed, as an
+        out-of-memory job is, or finished without a result), the way the job
+        would have: write the reason down, then drop the claim, which is what
+        lets the next request try again. Without the reason written, asking
+        again would find no claim and nothing else, and say unknown.
+
+        Written first, while the claim still stops a new one being made, so
+        that the claim made after this one is dropped, which clears a stale
+        reason, clears this one. (Two tasks failing the same claim at once can
+        still leave a reason beside a newer claim; that claim still reads as
+        pending, and its job overwrites or deletes the reason when it ends.)
+        """
+        self.store.write_json(paths.error, {'reason': reason})
         self._drop_claim(paths, claim)
         return _failed(export_id, reason)
 
