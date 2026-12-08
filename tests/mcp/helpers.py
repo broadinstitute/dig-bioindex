@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 
 import bioindex.server as server
 from bioindex.lib import portal_registry
+from bioindex.lib.export_store import LocalExportStore
+from bioindex.lib.exports import ExportKeys
 from bioindex.lib.portal_context import PortalContext
 
 # every setting the MCP layer reads from a portal's Config, at its default
@@ -50,6 +52,27 @@ def export_settings(local_dir, **overrides):
         "export_cf_private_key_secret": None,
         **overrides,
     }
+
+
+def publish_export(local_dir, portal, export_id, restrictions, prefix="exports"):
+    """
+    What a finished job leaves in the store `export_settings(local_dir)` names:
+    the data object, and a manifest that says which restrictions it was made
+    under.
+    """
+    store = LocalExportStore(str(local_dir))
+    keys = ExportKeys(prefix, portal, export_id)
+    data_key = keys.data("gene-finder")
+
+    with store.open_writer(data_key) as f:
+        f.write(b"gzipped rows")
+
+    store.write_json(keys.manifest, {
+        "export_id": export_id, "status": "ready", "index": "gene-finder", "keys": ["T2D"],
+        "format": "jsonl.gz", "rows": 2, "bytes": 12, "fields": ["g"], "preview": [{"g": "a"}, {"g": "b"}],
+        "generation": "gen-1", "restrictions": restrictions, "created_at": "2026-12-07T00:00:00Z",
+        "data_key": data_key,
+    })
 
 
 # not localhost: the SDK's DNS-rebinding guard would refuse it if it were on

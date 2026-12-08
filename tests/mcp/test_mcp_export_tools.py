@@ -9,9 +9,10 @@ import orjson
 import pytest
 
 import bioindex.api.mcp as mcp_api
-from bioindex.lib.agent_tools import ToolInputError
+from bioindex.lib import exports
+from bioindex.lib.agent_tools import ToolInputError, restrictions_fingerprint
 
-from .helpers import FakeExportService, app_client, export_settings, exporting, rpc, stub_ctx
+from .helpers import FakeExportService, app_client, export_settings, exporting, publish_export, rpc, stub_ctx
 
 EXPORT_TOOLS = {"export", "export_status"}
 EXPORT_ID = "0123456789abcdef01234567"
@@ -208,6 +209,26 @@ def test_export_status_with_a_bad_id_is_a_tool_error(monkeypatch, tmp_path):
     # an id of the right shape that nothing is known of is a result
     assert unknown["isError"] is False
     assert json.loads(unknown["content"][0]["text"]) == PAYLOADS["unknown"]
+
+
+def test_export_status_of_an_export_made_before_a_restriction_is_the_failed_payload(monkeypatch, tmp_path):
+    # the real service over a real store, so that what is refused is what the
+    # store holds and not what a fake was told to say
+    contexts = [stub_ctx("a", exports_enabled=True, **export_settings(tmp_path))]
+    publish_export(tmp_path, "a", EXPORT_ID, restrictions_fingerprint(None))
+
+    with app_client(contexts, monkeypatch) as client:
+        ready = _call(client, "export_status", {"export_id": EXPORT_ID})
+        assert json.loads(ready["content"][0]["text"])["status"] == "ready"
+
+        # a keyword is restricted after the file was made
+        monkeypatch.setattr(exports, "anonymous_restrictions", lambda ctx: {"g": {"secret"}})
+        stale = _call(client, "export_status", {"export_id": EXPORT_ID})
+
+    assert stale["isError"] is False
+    assert json.loads(stale["content"][0]["text"]) == {
+        "export_id": EXPORT_ID, "status": "failed",
+        "reason": "the portal's restrictions changed; request the export again"}
 
 
 def test_an_unexpected_error_is_masked(monkeypatch):

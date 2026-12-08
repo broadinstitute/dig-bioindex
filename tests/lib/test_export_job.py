@@ -215,6 +215,7 @@ def test_job_manifest_is_what_the_service_turns_into_ready(job, store):
         'fields': ['g', 'p', 'n'],
         'preview': [r for source in SRC for r in source][:5],
         'generation': GENERATION,
+        'restrictions': spec.restrictions,
         'data_key': data_key,
     }
     # the manifest is the one thing a ready export needs: it names a real object
@@ -305,6 +306,20 @@ def test_job_applies_restrictions(job, store, fetched, monkeypatch):
     manifest = store.read_json(_keys(spec).manifest)
     assert manifest['rows'] == 7
     assert 'b' not in [r['g'] for r in manifest['preview']]
+
+
+def test_job_manifest_names_the_restrictions_the_file_was_made_under(job, store, monkeypatch):
+    # the service hands a file out only while the portal's restrictions are
+    # still the ones it was made under, so the manifest has to say which they were
+    restricted = {'g': {'b', 'e'}}
+    monkeypatch.setattr(exports, 'anonymous_restrictions', lambda ctx: restricted)
+    spec = _spec(keys=None, restricted=restricted)
+
+    assert _run(_claim(store, spec)) == 0
+
+    manifest = store.read_json(_keys(spec).manifest)
+    assert manifest['restrictions'] == spec.restrictions == restrictions_fingerprint(restricted)
+    assert manifest['restrictions'] != restrictions_fingerprint(None)
 
 
 def test_job_data_is_gzip_with_no_timestamp(job, store):

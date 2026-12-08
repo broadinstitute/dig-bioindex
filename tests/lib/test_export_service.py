@@ -219,10 +219,43 @@ def _publish(store, spec):
         'export_id': spec.export_id, 'status': 'ready', 'index': spec.index, 'keys': list(spec.keys),
         'format': 'jsonl.gz', 'rows': 2, 'bytes': 12, 'fields': ['g', 'p'],
         'preview': [{'g': 'a', 'p': 0.5}, {'g': 'b', 'p': 0.01}], 'generation': GENERATION,
-        'created_at': START, 'data_key': data_key,
+        'restrictions': spec.restrictions, 'created_at': START, 'data_key': data_key,
     }
     store.write_json(keys.manifest, manifest)
     return manifest
+
+
+def _rewrite_manifest(store, spec, **changes):
+    """
+    Change what the manifest says, as one written by another version of the
+    job would. A change of None leaves the field out.
+    """
+    key = _keys(spec.export_id).manifest
+    manifest = store.read_json(key)
+    for name, value in changes.items():
+        if value is None:
+            del manifest[name]
+        else:
+            manifest[name] = value
+    store.write_json(key, manifest)
+
+
+def _stored(tmp_path):
+    """Every object in the store and what it holds, to show that nothing was touched."""
+    root = tmp_path / 'store'
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+
+
+RESTRICTED = {'g': {'secret'}}
+
+
+def _restrict(monkeypatch, restricted=RESTRICTED):
+    monkeypatch.setattr(exports, 'anonymous_restrictions', lambda c: restricted)
+
+
+def _changed(spec):
+    return {'export_id': spec.export_id, 'status': 'failed',
+            'reason': "the portal's restrictions changed; request the export again"}
 
 
 # --- claiming and following a job ---------------------------------------------
@@ -795,6 +828,152 @@ def test_a_file_made_before_a_restriction_is_not_served_after_it(service, ctx, s
     # a different export, made afresh with the restriction applied
     assert out == {'export_id': _spec(restricted={'g': {'secret'}}).export_id, 'status': 'pending'}
     assert len(runner.submitted) == 1
+
+
+# --- a manifest made under other restrictions -----------------------------------
+#
+# A new request after a keyword is restricted names a new export, but an id
+# already handed out names the old one. It must never be served: it holds rows
+# the portal now hides, and nothing else stops a caller who kept the id.
+
+def test_status_of_an_export_made_before_a_restriction_serves_nothing_and_deletes_nothing(
+        service, ctx, store, runner, budget, tmp_path, monkeypatch):
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('succeeded', None)
+    _publish(store, spec)
+    store.write_json(_keys(spec.export_id).error, {'reason': 'left by an earlier attempt'})
+    before = _stored(tmp_path)
+    used = budget.used_today()
+    _restrict(monkeypatch)
+
+    out = service.status(ctx, spec.export_id)
+
+    # no url and no preview: the whole answer is that it failed
+    assert out == _changed(spec)
+    # the manifest, data, claim and error are the lifecycle rule's to remove, and
+    # are all still there should the restriction be lifted
+    assert set(before) == {f'exports/p/{spec.export_id}/{name}'
+                           for name in ('manifest.json', 'gene-finder.jsonl.gz', 'spec.json', 'error.json')}
+    assert _stored(tmp_path) == before
+    assert budget.used_today() == used
+    assert len(runner.submitted) == 1
+
+
+@pytest.mark.parametrize('ask', ['request', 'status'])
+@pytest.mark.parametrize('recorded', ['another', None], ids=['another fingerprint', 'no fingerprint'])
+def test_a_manifest_that_does_not_name_the_current_restrictions_is_not_served(
+        service, ctx, store, runner, budget, fetched, tmp_path, ask, recorded):
+    # at the id the current restrictions give: the manifest of a job that ran
+    # before manifests said what they were made under is one such
+    spec = _spec()
+    _publish(store, spec)
+    _rewrite_manifest(store, spec, restrictions=recorded)
+    before = _stored(tmp_path)
+
+    out = _request(service, ctx) if ask == 'request' else service.status(ctx, spec.export_id)
+
+    assert out == _changed(spec)
+    assert _stored(tmp_path) == before
+    # never started over it, or sized it, or charged for it
+    assert runner.submitted == [] and fetched.calls == [] and budget.used_today() == 0
+
+
+@pytest.mark.parametrize('ask', ['request', 'status'])
+def test_a_stale_manifest_without_its_data_is_left_alone(service, ctx, store, runner, tmp_path, ask):
+    # an export that is no longer servable is not one to tidy up either: its
+    # manifest is dropped only once it is known to be this portal's own
+    spec = _finished(service, ctx, store, runner)
+    _rewrite_manifest(store, spec, restrictions='another')
+    before = _stored(tmp_path)
+
+    out = _request(service, ctx) if ask == 'request' else service.status(ctx, spec.export_id)
+
+    assert out == _changed(spec)
+    assert _stored(tmp_path) == before
+    assert len(runner.submitted) == 1
+
+
+def test_a_job_that_finished_after_a_restriction_was_added_is_not_served(
+        service, ctx, store, runner, monkeypatch):
+    # the manifest is not there when status looks for it, and is when the
+    # succeeded job's claim is followed
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('succeeded', None)
+    runner.on_status = lambda ref: _publish(store, spec)
+    _restrict(monkeypatch)
+
+    out = service.status(ctx, spec.export_id)
+
+    assert out == _changed(spec)
+    keys = _keys(spec.export_id)
+    assert store.exists(keys.manifest) and store.exists(keys.data('gene-finder'))
+    assert store.read_json(keys.spec) == {'spec': spec.to_json(), 'created_at': START, 'job_id': 'job-0'}
+    assert not store.exists(keys.error)
+    assert len(runner.submitted) == 1
+
+
+@pytest.mark.parametrize('ask', ['request', 'status'])
+@pytest.mark.parametrize('recorded', ['another', None], ids=['another fingerprint', 'no fingerprint'])
+def test_a_succeeded_job_whose_manifest_names_other_restrictions_is_not_served(
+        service, ctx, store, runner, budget, ask, recorded):
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('succeeded', None)
+
+    def finish(ref):
+        _publish(store, spec)
+        _rewrite_manifest(store, spec, restrictions=recorded)
+
+    runner.on_status = finish
+    used = budget.used_today()
+
+    out = _request(service, ctx) if ask == 'request' else service.status(ctx, spec.export_id)
+
+    assert out == _changed(spec)
+    assert store.exists(_keys(spec.export_id).manifest) and store.exists(_keys(spec.export_id).spec)
+    assert len(runner.submitted) == 1 and budget.used_today() == used
+
+
+@pytest.mark.parametrize('ask', ['request', 'status'])
+def test_an_export_made_under_the_current_restrictions_is_served(service, ctx, store, runner, monkeypatch, ask):
+    _restrict(monkeypatch)
+    spec = _spec(restricted=RESTRICTED)
+    manifest = _publish(store, spec)
+
+    out = _request(service, ctx) if ask == 'request' else service.status(ctx, spec.export_id)
+
+    assert out['status'] == 'ready'
+    assert out['url'] == store.signed_url(manifest['data_key'], URL_TTL)[0]
+    assert out['preview'] == manifest['preview']
+    assert runner.submitted == []
+
+
+def test_an_export_is_served_again_once_the_restriction_is_lifted(service, ctx, store, monkeypatch):
+    spec = _spec()
+    _publish(store, spec)
+
+    _restrict(monkeypatch)
+    assert service.status(ctx, spec.export_id) == _changed(spec)
+
+    # nothing was deleted, so the file is as good as it was
+    _restrict(monkeypatch, None)
+    assert service.status(ctx, spec.export_id)['status'] == 'ready'
+
+
+def test_status_reads_the_restrictions_once(service, ctx, store, runner, monkeypatch):
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('succeeded', None)
+    runner.on_status = lambda ref: _publish(store, spec)
+    asked = []
+    monkeypatch.setattr(exports, 'anonymous_restrictions', lambda c: asked.append(c))
+
+    # finds no manifest, then follows the claim, and finds it there
+    assert service.status(ctx, spec.export_id)['status'] == 'ready'
+
+    assert asked == [ctx]
 
 
 # --- whole-index exports ------------------------------------------------------

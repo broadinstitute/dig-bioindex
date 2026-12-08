@@ -245,6 +245,9 @@ class ExportService:
             shape.compile_where(where)
         _check_where_values(where)
 
+        # read once, so the spec and the check of any file found are made
+        # against the same restrictions
+        restrictions = _current_restrictions(ctx)
         spec = ExportSpec(
             portal=ctx.name,
             index=index,
@@ -253,18 +256,18 @@ class ExportService:
             fields=None if fields is None else tuple(fields),
             where=None if where is None else tuple(dict(clause) for clause in where),
             generation=index_generation(ctx.engine, index),
-            restrictions=restrictions_fingerprint(anonymous_restrictions(ctx)),
+            restrictions=restrictions,
         )
         export_id = spec.export_id
         paths = ExportKeys(self.prefix, ctx.name, export_id)
 
-        manifest = self._published(paths)
-        if manifest is not None:
-            return self._ready(export_id, manifest)
+        published = self._published(paths, restrictions)
+        if published is not None:
+            return published
 
         claim = self.store.read_json(paths.spec)
         if claim is not None:
-            followed = self._follow(export_id, paths, claim)
+            followed = self._follow(export_id, paths, claim, restrictions)
             if followed is not None:
                 return followed
             # the claim was abandoned before its job started, and is gone now
@@ -292,13 +295,17 @@ class ExportService:
 
         paths = ExportKeys(self.prefix, ctx.name, export_id)
 
-        manifest = self._published(paths)
-        if manifest is not None:
-            return self._ready(export_id, manifest)
+        # an id outlives the restrictions it was made under, so a file is
+        # handed out by id only if it was made under the portal's current ones
+        restrictions = _current_restrictions(ctx)
+
+        published = self._published(paths, restrictions)
+        if published is not None:
+            return published
 
         claim = self.store.read_json(paths.spec)
         if claim is not None:
-            return self._follow(export_id, paths, claim) or _failed(export_id, NEVER_STARTED)
+            return self._follow(export_id, paths, claim, restrictions) or _failed(export_id, NEVER_STARTED)
 
         # a job that refuses its export writes why and drops the claim itself
         error = self.store.read_json(paths.error)
@@ -319,7 +326,7 @@ class ExportService:
             # another request claimed it since this one looked. Follow that
             # claim, once: one that is gone again already is not worth chasing.
             winner = self.store.read_json(paths.spec)
-            followed = None if winner is None else self._follow(export_id, paths, winner)
+            followed = None if winner is None else self._follow(export_id, paths, winner, spec.restrictions)
             return _busy(export_id, CLAIM_IN_FLIGHT) if followed is None else followed
 
         try:
@@ -343,17 +350,24 @@ class ExportService:
         self.store.write_json(paths.spec, {**claim, 'job_id': ref})
         return _pending(export_id)
 
-    def _published(self, paths):
+    def _published(self, paths, restrictions):
         """
-        The manifest of an export whose data object is there to hand out, or
-        None. A manifest can outlive its data (an object expired or deleted),
-        and would then hand out a url to nothing. It is deleted, and with it
-        the claim of the finished job that made it, so the export is as if it
-        had never been made, and can be made again.
+        The answer for an export whose manifest is there, ready or failed as
+        `_ready` has it, or None when there is no manifest, or none whose data
+        object is there to hand out. A manifest can outlive its data (an
+        object expired or deleted), and would then hand out a url to nothing.
+        It is deleted, and with it the claim of the finished job that made it,
+        so the export is as if it had never been made, and can be made again.
         """
         manifest = self.store.read_json(paths.manifest)
-        if manifest is None or self.store.exists(manifest['data_key']):
-            return manifest
+        if manifest is None:
+            return None
+
+        # only a manifest made under the current restrictions is tidied: any
+        # other is answered as it stands, because it is left for the lifecycle
+        # rule to remove and is good again if the restrictions are reverted
+        if not _made_under(manifest, restrictions) or self.store.exists(manifest['data_key']):
+            return self._ready(paths.export_id, manifest, restrictions)
 
         log.warning('export %s has a manifest but no data object; dropping it', paths.export_id)
         self.store.delete(paths.manifest)
@@ -381,7 +395,7 @@ class ExportService:
         state, _ = self.runner.status(ref)
         return state == 'pending' or (state == 'unknown' and self._young(claim))
 
-    def _follow(self, export_id, paths, claim):
+    def _follow(self, export_id, paths, claim, restrictions):
         """
         What a claim says of its export. None for a claim abandoned before its
         job was submitted, which is dropped here so the export can be claimed
@@ -409,7 +423,7 @@ class ExportService:
             # the job may have finished since the manifest was looked for
             manifest = self.store.read_json(paths.manifest)
             if manifest is not None:
-                return self._ready(export_id, manifest)
+                return self._ready(export_id, manifest, restrictions)
 
             return self._fail_claim(export_id, paths, claim, JOB_LEFT_NO_RESULT)
 
@@ -465,7 +479,18 @@ class ExportService:
             except Exception:
                 log.exception('could not give back %d bytes of the daily export budget', reserved)
 
-    def _ready(self, export_id, manifest):
+    def _ready(self, export_id, manifest, restrictions):
+        """
+        The answer for a manifest: the export, signed url and preview and all,
+        if it was made under `restrictions`, and failed if not. This is the one
+        place a url or a row is handed out, so nothing is served from a file
+        made under other restrictions, whichever way its manifest was found. It
+        is only read: a refused file is left for the lifecycle rule to remove,
+        and its claim and budget are not touched.
+        """
+        if not _made_under(manifest, restrictions):
+            return _failed(export_id, RESTRICTIONS_CHANGED)
+
         url, expires = self.store.signed_url(manifest['data_key'], self.url_ttl)
 
         return {
@@ -485,6 +510,20 @@ class ExportService:
 def _require_exports(ctx):
     if not ctx.config.exports_enabled:
         raise ToolInputError(NOT_ENABLED)
+
+
+def _current_restrictions(ctx) -> str:
+    """The fingerprint of what the portal hides from an anonymous reader now."""
+    return restrictions_fingerprint(anonymous_restrictions(ctx))
+
+
+def _made_under(manifest, restrictions) -> bool:
+    """
+    Whether a manifest says its file was made under `restrictions`. One that
+    does not say, as a job that predates the field wrote none, cannot be shown
+    to have been, and is taken not to have been.
+    """
+    return manifest.get('restrictions') == restrictions
 
 
 _INT64 = range(-2 ** 63, 2 ** 63)
@@ -766,6 +805,10 @@ def run_export(spec: ExportSpec, ctx, store: ExportStore, prefix: str, restricte
         # an agent reads this, so a long value is cut; the data file is never cut
         'preview': [{name: shape._clip(value, max_string) for name, value in row.items()} for row in preview],
         'generation': spec.generation,
+        # _refusal has checked this against the restrictions the file was made
+        # under; the service hands the file out only while they are still the
+        # portal's, and can tell only by what is written here
+        'restrictions': spec.restrictions,
         'created_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'data_key': data_key,
     }

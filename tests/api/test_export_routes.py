@@ -9,9 +9,10 @@ import pytest
 
 import bioindex.api.export as export_api
 import bioindex.server as server
-from bioindex.lib.agent_tools import ToolInputError
+from bioindex.lib import exports
+from bioindex.lib.agent_tools import ToolInputError, restrictions_fingerprint
 
-from ..mcp.helpers import FakeExportService, app_client, export_settings, exporting, stub_ctx
+from ..mcp.helpers import FakeExportService, app_client, export_settings, exporting, publish_export, stub_ctx
 
 EXPORT_ID = "0123456789abcdef01234567"
 NOT_ENABLED = {"detail": "exports are not enabled for this portal"}
@@ -317,6 +318,26 @@ def test_the_real_service_is_built_from_the_portals_settings(monkeypatch, tmp_pa
 
         # and an id that could not have been made is refused, not looked up
         assert _get(client, "not-an-id").status_code == 400
+
+
+def test_an_export_made_before_a_restriction_is_a_502_with_its_reason(monkeypatch, tmp_path):
+    # the real service over a real store, so that what is refused is what the
+    # store holds and not what a fake was told to say
+    contexts = [stub_ctx("a", mcp_enabled=False, exports_enabled=True, **export_settings(tmp_path))]
+    publish_export(tmp_path, "a", EXPORT_ID, restrictions_fingerprint(None))
+
+    with app_client(contexts, monkeypatch) as client:
+        ready = _get(client)
+        assert (ready.status_code, ready.json()["status"]) == (200, "ready")
+        assert ready.json()["url"] and ready.json()["preview"]
+
+        # a keyword is restricted after the file was made
+        monkeypatch.setattr(exports, "anonymous_restrictions", lambda ctx: {"g": {"secret"}})
+        stale = _get(client)
+
+    assert stale.status_code == 502
+    assert stale.json() == _payload("failed", reason="the portal's restrictions changed; request the export again")
+    assert stale.headers["Cache-Control"] == "no-store"
 
 
 def test_no_portal_exporting_means_no_service(monkeypatch):
