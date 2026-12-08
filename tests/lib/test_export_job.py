@@ -86,7 +86,8 @@ def store(tmp_path):
 
 @pytest.fixture
 def job_ctx():
-    config = SimpleNamespace(exports_enabled=True, mcp_max_string=MAX_STRING)
+    config = SimpleNamespace(exports_enabled=True, mcp_max_string=MAX_STRING, s3_bucket='bucket',
+                             s3_path=lambda prefix: f'root/{prefix}')
     return PortalContext(name='p', config=config, engine=MagicMock(), indexes=_indexes())
 
 
@@ -94,7 +95,9 @@ def job_ctx():
 def fetched(monkeypatch):
     """
     Stand in for query.fetch and query.fetch_all with a real RecordReader over
-    in-memory records, which applies whatever `restricted` it is given.
+    in-memory records, which applies whatever `restricted` it is given; and
+    for the listing a whole-index request estimates from, one small object a
+    source, which is not a read and so is not in `calls`.
     """
     held = SimpleNamespace(calls=[], readers=[], sources=SRC)
 
@@ -104,8 +107,12 @@ def fetched(monkeypatch):
         held.readers.append(reader)
         return reader
 
+    def list_objects(bucket, prefix, **kwargs):
+        return iter([{'Key': f'{prefix}{i}.json', 'Size': 100} for i, _ in enumerate(held.sources)])
+
     monkeypatch.setattr(exports.query, 'fetch', lambda *a, **kw: answer('fetch', a, kw))
     monkeypatch.setattr(exports.query, 'fetch_all', lambda *a, **kw: answer('fetch_all', a, kw))
+    monkeypatch.setattr(exports.query, 'list_objects', list_objects)
     return held
 
 

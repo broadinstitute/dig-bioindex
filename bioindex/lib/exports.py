@@ -53,7 +53,7 @@ NOT_ENABLED = "exports are not enabled for this portal"
 BAD_EXPORT_ID = "unknown export id format"
 # a where clause filters what is written, not what is read, so suggesting one
 # would send a caller round the same refusal again
-SIZE_REFUSAL = ("export would read about {gib:.1f} GiB; the limit is {limit:.0f} GiB. "
+SIZE_REFUSAL = ("export would read {amount} {gib:.1f} GiB; the limit is {limit:.0f} GiB. "
                 "Narrow the keys; a where clause filters rows but does not reduce the read")
 DAILY_BUDGET_REFUSAL = "daily export budget reached; try again tomorrow (UTC)"
 QUEUE_FULL = "the export queue is full; try again in a few minutes"
@@ -269,9 +269,10 @@ class ExportService:
                 return followed
             # the claim was abandoned before its job started, and is gone now
 
-        estimate = _estimate(ctx, found, keys)
+        estimate, whole = _estimate(ctx, found, keys, self.max_bytes)
         if estimate > self.max_bytes:
-            reason = SIZE_REFUSAL.format(gib=estimate / _GIB, limit=self.max_bytes / _GIB)
+            amount = 'about' if whole else 'more than'
+            reason = SIZE_REFUSAL.format(amount=amount, gib=estimate / _GIB, limit=self.max_bytes / _GIB)
             return _refused(export_id, 'size', reason)
 
         if self.runner.queued_count(self.max_queued) > self.max_queued:
@@ -520,22 +521,44 @@ def _resolve(ctx, index, keys):
     return resolve_index(ctx, index, arity), arity
 
 
-def _estimate(ctx, found, keys):
+def _estimate(ctx, found, keys, max_bytes):
     """
     About how many bytes the export's job will read, worked out from the index
     alone: building a reader reads no records. Restrictions filter records but
     never change which bytes are read, so the reader is built without them.
+    Also whether that is the whole of it: a whole-index estimate stops once
+    it passes `max_bytes`, and is then only a floor.
     """
+    if keys is None:
+        return _whole_index_estimate(ctx.config, found, max_bytes)
+
     with _input_errors():
-        if keys is None:
-            reader = query.fetch_all(ctx.config, found, restricted=None)
-        else:
-            reader = query.fetch(ctx.config, ctx.engine, found, keys, restricted=None)
+        reader = query.fetch(ctx.config, ctx.engine, found, keys, restricted=None)
 
     try:
-        return estimate_read_bytes(reader, found)
+        return estimate_read_bytes(reader, found), True
     finally:
         _close(reader)
+
+
+def _whole_index_estimate(config, found, max_bytes):
+    """
+    What estimate_read_bytes would make of fetch_all's reader, whose sources
+    are the index's data objects, each unbounded. fetch_all lists every object
+    under the prefix first, and a refused export needs only enough of them to
+    pass the cap, so here the listing is summed as it comes and stops there.
+    """
+    factor = COMPRESSION_RATIO if found.compressed else 1
+    total = 0
+
+    with _input_errors():
+        for s3_object in query.list_objects(config.s3_bucket, config.s3_path(found.s3_prefix)):
+            if query.is_data_object(s3_object):
+                total += s3_object['Size'] * factor
+                if total > max_bytes:
+                    return total, False
+
+    return total, True
 
 
 def _pending(export_id):

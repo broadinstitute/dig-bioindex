@@ -119,17 +119,24 @@ def db(monkeypatch):
 @pytest.fixture
 def ctx(db, monkeypatch):
     monkeypatch.setattr(exports, 'index_generation', lambda engine, name: GENERATION)
-    config = SimpleNamespace(exports_enabled=True)
+    config = SimpleNamespace(exports_enabled=True, s3_bucket='bucket', s3_path=lambda prefix: f'root/{prefix}')
     return PortalContext(name='p', config=config, engine=MagicMock(), indexes=dict(db.indexes))
+
+
+def _object(key, size):
+    return {'Key': key, 'Size': size}
 
 
 @pytest.fixture
 def fetched(monkeypatch):
     """
-    Stand in for query.fetch and query.fetch_all: each call is recorded with the
-    reader it was given, whose size and boundedness a test can set.
+    Stand in for every S3 read an estimate makes. query.fetch and
+    query.fetch_all are recorded with the reader they were given, whose size
+    and boundedness a test can set; query.list_objects is recorded and yields
+    `objects` (by default one data object of `size`), counting how many it
+    was asked for in `listed`.
     """
-    held = SimpleNamespace(calls=[], readers=[], size=SIZE, bounded=True, raises=None)
+    held = SimpleNamespace(calls=[], readers=[], size=SIZE, bounded=True, raises=None, objects=None, listed=0)
 
     def answer(kind, args, kwargs):
         held.calls.append((kind, args, kwargs))
@@ -139,8 +146,16 @@ def fetched(monkeypatch):
         held.readers.append(reader)
         return reader
 
+    def list_objects(*args, **kwargs):
+        held.calls.append(('list_objects', args, kwargs))
+        objects = held.objects if held.objects is not None else [_object('k.json', held.size)]
+        for obj in objects:
+            held.listed += 1
+            yield obj
+
     monkeypatch.setattr(exports.query, 'fetch', lambda *a, **kw: answer('fetch', a, kw))
     monkeypatch.setattr(exports.query, 'fetch_all', lambda *a, **kw: answer('fetch_all', a, kw))
+    monkeypatch.setattr(exports.query, 'list_objects', list_objects)
     return held
 
 
@@ -800,26 +815,67 @@ def test_whole_index_estimate_scales_compressed():
 
 
 def test_whole_index_export_uses_the_lowest_arity(service, ctx, store, fetched, budget):
-    fetched.bounded = False
-
     out = _request(service, ctx, keys=None)
 
     spec = _spec(arity=1, keys=None)
     assert out == {'export_id': spec.export_id, 'status': 'pending'}
+    # the objects of the arity-1 index are listed, and no reader is built
     (kind, args, kwargs), = fetched.calls
-    assert kind == 'fetch_all'
-    assert args == (ctx.config, ctx.indexes[('gene-finder', 1)]) and kwargs == {'restricted': None}
+    assert (kind, args, kwargs) == ('list_objects', ('bucket', 'root/finder/'), {})
     assert ExportSpec.from_json(store.read_json(_keys(spec.export_id).spec)['spec']) == spec
     assert budget.used_today() == SIZE
 
 
 def test_whole_index_export_of_a_compressed_index_is_scaled(service, ctx, fetched, budget):
-    fetched.bounded = False
-
     out = _request(service, ctx, index='packed', keys=None)
 
     assert out['export_id'] == _spec(index='packed', arity=2, keys=None).export_id
+    assert fetched.calls[0][1] == ('bucket', 'root/packed2/')
+    # a listing gives a compressed object's stored size, about a quarter of what is read
     assert budget.used_today() == 4 * SIZE
+
+
+def test_whole_index_estimate_counts_only_data_objects(service, ctx, fetched, budget):
+    fetched.objects = [_object('packed2/a.json.gz', 100), _object('packed2/a.json.gz.gzi', 50),
+                       _object('packed2/b.json.gz', 200), _object('packed2/b.json.gz.gzi.gz', 7)]
+
+    assert _request(service, ctx, index='packed', keys=None)['status'] == 'pending'
+
+    assert budget.used_today() == 4 * 300
+    assert fetched.listed == 4
+
+
+def test_whole_index_estimate_stops_listing_once_over_the_cap(service, ctx, store, runner, budget, fetched):
+    # a big index is refused after listing just past the cap, not after listing all of it
+    fetched.objects = [_object(f'finder/{i}.json', GIB) for i in range(1000)]
+
+    out = _request(service, ctx, keys=None)
+
+    spec = _spec(keys=None)
+    assert out == {'export_id': spec.export_id, 'status': 'refused', 'refusal': 'size',
+                   'reason': "export would read more than 3.0 GiB; the limit is 2 GiB. "
+                             "Narrow the keys; a where clause filters rows but does not reduce the read"}
+    # two reach the cap exactly, which is allowed; the third passes it
+    assert fetched.listed == 3
+    assert not store.exists(_keys(spec.export_id).spec)
+    assert runner.submitted == [] and budget.used_today() == 0
+
+
+def test_whole_index_estimate_of_a_compressed_index_stops_on_the_scaled_total(service, ctx, fetched):
+    fetched.objects = [_object(f'packed2/{i}.json.gz', 300 * 1024 ** 2) for i in range(1000)]
+
+    out = _request(service, ctx, index='packed', keys=None)
+
+    # 4 x 300 MiB a object: 1.2 GiB after one, 2.3 GiB after two
+    assert out['status'] == 'refused' and 'more than 2.3 GiB' in out['reason']
+    assert fetched.listed == 2
+
+
+def test_whole_index_exactly_at_the_cap_is_accepted(service, ctx, fetched, runner):
+    fetched.objects = [_object('finder/a.json', MAX_BYTES - 1), _object('finder/b.json', 1)]
+
+    assert _request(service, ctx, keys=None)['status'] == 'pending'
+    assert fetched.listed == 2 and len(runner.submitted) == 1
 
 
 def test_whole_index_reloads_for_a_new_name(service, ctx, db, fetched):
