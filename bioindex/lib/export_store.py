@@ -389,6 +389,13 @@ def _make_cloudfront_store(settings, signing: bool) -> S3ExportStore:
     if not signing:
         return S3ExportStore(settings.export_bucket)
 
+    # every link is built as https://<domain>/<key>, so a scheme, a path or
+    # stray whitespace (a newline pasted in with it) would make each one wrong
+    domain = settings.export_cf_domain
+    if '/' in domain or any(c.isspace() for c in domain):
+        raise ValueError(f'BIOINDEX_EXPORT_CF_DOMAIN must be a bare host name, without a scheme, '
+                         f'path or whitespace; got {domain!r}')
+
     secret_id = settings.export_cf_private_key_secret
     secret = aws.secret_lookup(secret_id)
     pem = secret.get('private_key') if isinstance(secret, dict) else None

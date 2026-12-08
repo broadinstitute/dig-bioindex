@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 
@@ -87,14 +88,14 @@ def test_signature_does_not_verify_against_another_key(store):
     other = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
     url, _ = store.signed_url(KEY, 3600)
 
-    with pytest.raises(Exception):
+    with pytest.raises(InvalidSignature):
         _verify(other, url)
 
 
 def test_signature_does_not_cover_a_different_resource(store, public_key):
     url, _ = store.signed_url(KEY, 3600)
 
-    with pytest.raises(Exception):
+    with pytest.raises(InvalidSignature):
         _verify(public_key, url.replace('abc', 'xyz'))
 
 
@@ -252,6 +253,37 @@ def test_make_store_cloudfront_names_every_missing_setting(secret):
     for variable in ('BIOINDEX_EXPORT_BUCKET', 'BIOINDEX_EXPORT_CF_DOMAIN', 'BIOINDEX_EXPORT_CF_KEY_ID',
                      'BIOINDEX_EXPORT_CF_PRIVATE_KEY_SECRET'):
         assert variable in message
+
+
+@pytest.mark.parametrize('domain', [
+    f'https://{DOMAIN}',
+    f'http://{DOMAIN}',
+    f'{DOMAIN}/',
+    f'{DOMAIN}/exports',
+    f' {DOMAIN}',
+    f'{DOMAIN}\n',
+    f'{DOMAIN}\t',
+    'dxyz cloudfront.net',
+])
+def test_make_store_cloudfront_refuses_a_domain_that_is_not_a_bare_host(secret, domain):
+    # the url is built as https://<domain>/<key>, so any of these makes every link wrong
+    with pytest.raises(ValueError, match='^BIOINDEX_EXPORT_CF_DOMAIN must be a bare host name') as raised:
+        make_store(_settings(export_cf_domain=domain))
+
+    assert repr(domain) in str(raised.value)
+    secret.assert_not_called()
+
+
+@pytest.mark.parametrize('domain', [DOMAIN, 'downloads.example.org', 'downloads.example.org:8443'])
+def test_make_store_cloudfront_takes_a_bare_host(secret, domain):
+    store = make_store(_settings(export_cf_domain=domain))
+
+    assert store.signed_url(KEY, 60)[0].startswith(f'https://{domain}/{KEY}?')
+
+
+def test_without_signing_the_domain_is_not_checked(secret):
+    # the job never builds a url, as it never reads the other distribution settings
+    assert type(make_store(_settings(export_cf_domain=f'https://{DOMAIN}/'), signing=False)) is S3ExportStore
 
 
 @pytest.mark.parametrize('contents', [{}, {'other': 'x'}, {'private_key': ''}, {'private_key': None}, 'a-string'])
