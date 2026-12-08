@@ -348,9 +348,8 @@ def test_busy_when_gate_exhausted(monkeypatch, caplog):
 
     def exhausted(ctx, **kw):
         # built here, inside the lifespan, so the gate belongs to the app's loop
-        gate = anyio.Semaphore(2)
-        gate.acquire_nowait()
-        gate.acquire_nowait()
+        gate = mcp_api.Gate(2, max_waiting=2)
+        assert gate.take_now() and gate.take_now()
         return real(ctx, **{**kw, "gate": gate, "busy_wait": 0})
 
     monkeypatch.setattr(mcp_api, "build_portal_server", exhausted)
@@ -408,9 +407,25 @@ def _probe_tool(gate, busy_wait, body):
     return register(probe)
 
 
+def _full_gate(max_waiting=1):
+    """
+    A gate of one slot, already taken.
+    """
+    gate = mcp_api.Gate(1, max_waiting=max_waiting)
+    assert gate.take_now()
+    return gate
+
+
+async def _until_waiting(gate, n):
+    """
+    Yield to the other tasks until `n` calls are waiting on the gate.
+    """
+    while gate.waiting != n:
+        await anyio.sleep(0)
+
+
 async def test_a_call_waiting_for_the_gate_holds_no_worker_thread():
-    gate = anyio.Semaphore(1)
-    gate.acquire_nowait()
+    gate = _full_gate()
     call = _probe_tool(gate, 10, lambda: {"ok": True})
     limiter = anyio.to_thread.current_default_thread_limiter()
     borrowed = limiter.borrowed_tokens
@@ -422,21 +437,18 @@ async def test_a_call_waiting_for_the_gate_holds_no_worker_thread():
     with anyio.fail_after(10):
         async with anyio.create_task_group() as tg:
             tg.start_soon(run)
-
-            # yield until the call is parked on the gate
-            while gate.statistics().tasks_waiting == 0:
-                await anyio.sleep(0)
+            await _until_waiting(gate, 1)
 
             # it waits on the event loop: the pool the API's handlers run on is untouched
             assert limiter.borrowed_tokens == borrowed
             gate.release()
 
     assert result["text"] == '{"ok":true}'
+    assert gate.waiting == 0
 
 
 async def test_a_call_that_waits_too_long_is_busy():
-    gate = anyio.Semaphore(1)
-    gate.acquire_nowait()
+    gate = _full_gate()
     ran = []
     call = _probe_tool(gate, 0.01, lambda: ran.append(1) or {})
 
@@ -444,13 +456,128 @@ async def test_a_call_that_waits_too_long_is_busy():
         await call()
 
     assert not ran
-    assert gate.statistics().tasks_waiting == 0
+    assert gate.waiting == 0
+
+
+async def test_a_call_past_the_waiting_cap_is_busy_at_once():
+    # each waiting call holds a connection, and uvicorn admits only so many
+    gate = _full_gate(max_waiting=1)
+    ran = []
+    first = _probe_tool(gate, 10, lambda: ran.append("first") or {"ok": True})
+    second = _probe_tool(gate, 10, lambda: ran.append("second") or {})
+    result = {}
+
+    async def run():
+        result["text"] = await first()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run)
+
+        with anyio.fail_after(10):
+            await _until_waiting(gate, 1)
+
+        # the gate is full and so is the line for it: no wait, however long the second may wait
+        with anyio.fail_after(1):
+            with pytest.raises(mcp_api.ToolError, match="bioindex is busy"):
+                await second()
+
+        assert gate.waiting == 1
+        gate.release()
+
+    assert ran == ["first"] and result["text"] == '{"ok":true}'
+
+
+async def test_as_many_calls_may_wait_as_the_cap_allows():
+    gate = _full_gate(max_waiting=2)
+    done = []
+    calls = [_probe_tool(gate, 10, lambda: {}) for _ in range(2)]
+
+    async def run(call):
+        await call()
+        done.append(call)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            for call in calls:
+                tg.start_soon(run, call)
+
+            # both wait; each hands the slot on to the next when it is done
+            await _until_waiting(gate, 2)
+            gate.release()
+
+    assert len(done) == 2 and gate.waiting == 0
+
+
+async def test_a_waiter_that_times_out_frees_its_place():
+    gate = _full_gate(max_waiting=1)
+    impatient = _probe_tool(gate, 0.01, lambda: {})
+    patient = _probe_tool(gate, 10, lambda: {"ok": True})
+    result = {}
+
+    with pytest.raises(mcp_api.ToolError, match="bioindex is busy"):
+        await impatient()
+
+    assert gate.waiting == 0
+
+    async def run():
+        result["text"] = await patient()
+
+    # the place it held is free, so the next call waits rather than being turned away
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run)
+            await _until_waiting(gate, 1)
+            gate.release()
+
+    assert result["text"] == '{"ok":true}'
+
+
+async def test_a_waiter_that_is_cancelled_frees_its_place():
+    # a client that goes away cancels its call while it waits
+    gate = _full_gate(max_waiting=1)
+    call = _probe_tool(gate, 10, lambda: {})
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call)
+            await _until_waiting(gate, 1)
+            tg.cancel_scope.cancel()
+
+    assert gate.waiting == 0
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call)
+            await _until_waiting(gate, 1)
+            gate.release()
+
+    assert gate.waiting == 0
+
+
+def test_the_process_gate_lets_as_many_wait_as_it_runs(monkeypatch):
+    real = mcp_api.build_portal_server
+    seen = []
+
+    def spy(ctx, **kw):
+        gate = kw["gate"]
+        slots = sum(gate.take_now() for _ in range(5))
+        seen.append((slots, gate.max_waiting))
+        for _ in range(slots):
+            gate.release()
+        return real(ctx, **kw)
+
+    monkeypatch.setattr(mcp_api, "build_portal_server", spy)
+
+    with app_client([stub_ctx("a", mcp_concurrency=3)], monkeypatch):
+        pass
+
+    assert seen == [(3, 3)]
 
 
 async def test_the_tool_body_runs_in_a_worker_thread():
     loop_thread = threading.get_ident()
     seen = []
-    call = _probe_tool(anyio.Semaphore(1), 0, lambda: seen.append(threading.get_ident()) or {})
+    call = _probe_tool(mcp_api.Gate(1, max_waiting=1), 0, lambda: seen.append(threading.get_ident()) or {})
 
     await call()
 

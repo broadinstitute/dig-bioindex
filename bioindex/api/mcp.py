@@ -106,27 +106,65 @@ def _log(level, outcome, start, fields, result=None, exc_info=False):
     logger.log(level, 'tool', exc_info=exc_info, extra=extra)
 
 
-async def _take(gate, busy_wait):
+class Gate:
     """
-    Wait up to `busy_wait` seconds for a slot of `gate`; False if none came.
+    How many tool calls the process runs at once, and how many more may wait
+    for a turn.
 
-    The wait is on the event loop, so a call over the cap holds none of the
-    worker threads that the API's sync handlers also run on. A free slot is
-    taken first without waiting, because a zero wait would cancel even that.
+    A waiting call holds no worker thread, but it does hold its connection,
+    and with it one of the requests uvicorn's limit_concurrency admits to the
+    worker, which the portal pages need too. So only so many may wait, and a
+    call past them is told at once that the server is busy. The count needs no
+    lock: it only changes on the event loop, which is one thread.
     """
-    try:
-        gate.acquire_nowait()
+
+    def __init__(self, slots: int, max_waiting: int):
+        self._slots = anyio.Semaphore(slots, max_value=slots)
+        self.max_waiting = max_waiting
+        self.waiting = 0
+
+    def take_now(self) -> bool:
+        """
+        A free slot, taken without waiting; False if there is none.
+        """
+        try:
+            self._slots.acquire_nowait()
+        except anyio.WouldBlock:
+            return False
+
         return True
-    except anyio.WouldBlock:
-        pass
 
-    try:
-        with anyio.fail_after(busy_wait):
-            await gate.acquire()
-    except TimeoutError:
-        return False
+    async def take(self, busy_wait: float) -> bool:
+        """
+        Wait up to `busy_wait` seconds for a slot; False if none came, or at
+        once if as many calls as may wait already are.
 
-    return True
+        The wait is on the event loop, so a call over the cap holds none of the
+        worker threads that the API's sync handlers also run on. A free slot is
+        taken first without waiting, because a zero wait would cancel even that.
+        """
+        if self.take_now():
+            return True
+
+        if self.waiting >= self.max_waiting:
+            return False
+
+        # given back however the wait ends: a slot, the timeout, or the
+        # caller going away, which cancels it
+        self.waiting += 1
+
+        try:
+            with anyio.fail_after(busy_wait):
+                await self._slots.acquire()
+        except TimeoutError:
+            return False
+        finally:
+            self.waiting -= 1
+
+        return True
+
+    def release(self):
+        self._slots.release()
 
 
 def _registrar(server, ctx, gate, busy_wait):
@@ -181,7 +219,7 @@ def _registrar(server, ctx, gate, busy_wait):
 
             # wait a little for a slot rather than queue without limit; an
             # agent told it is busy can retry, a request left queuing just times out
-            if not await _take(gate, busy_wait):
+            if not await gate.take(busy_wait):
                 _log(logging.INFO, 'busy', start, fields)
                 raise ToolError(BUSY)
 
@@ -198,7 +236,7 @@ def _registrar(server, ctx, gate, busy_wait):
     return register
 
 
-def build_portal_server(ctx, *, gate: anyio.Semaphore, busy_wait: float, export_service=None) -> MCPServer:
+def build_portal_server(ctx, *, gate: Gate, busy_wait: float, export_service=None) -> MCPServer:
     """
     The MCP server for one portal. `gate` is shared by every portal in the
     process, since they share its threads, database pools and memory.
@@ -325,7 +363,7 @@ def build_mcp_apps(contexts, export_service=None):
     busy_wait = settings['mcp_busy_wait_seconds']
 
     # one per process, made here inside the lifespan so it is the serving loop's
-    gate = anyio.Semaphore(concurrency, max_value=concurrency)
+    gate = Gate(concurrency, max_waiting=concurrency)
     apps = {}
 
     for ctx in enabled:
