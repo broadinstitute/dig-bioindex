@@ -32,6 +32,8 @@ TOOL_FIELDS = (
     'bytes_scanned',
     'result_bytes',
     'export_id',
+    # what became of an export; not `status`, which is the http status above
+    'result_status',
 )
 
 

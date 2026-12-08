@@ -24,3 +24,12 @@ class OrderBy(BaseModel):
 
     field: str
     desc: bool = False
+
+
+def where_dicts(where: list[WhereClause] | None) -> list[dict] | None:
+    """
+    A where as the plain dicts the shaping layer takes. Unset fields stay out,
+    so a clause missing its value is refused there rather than read as a
+    comparison with null.
+    """
+    return None if where is None else [clause.model_dump(exclude_unset=True) for clause in where]

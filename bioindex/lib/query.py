@@ -35,6 +35,18 @@ def fetch_multi(executor, config, engine, index, queries, restricted=None):
     return MultiRecordReader(readers)
 
 
+def is_data_object(s3_object):
+    """
+    Whether an object listed under an index's prefix holds its records.
+    bioindex's compressed-index workflow writes a bgzip index file alongside
+    each data file (.json.gz.gzi or .json.gz.gzi.gz). S3 listing returns
+    everything under the prefix, so without this filter the reader would
+    try to parse the bgzip index as JSON records and fail.
+    """
+    key = s3_object['Key']
+    return not (key.endswith('.gzi') or key.endswith('.gzi.gz'))
+
+
 def fetch_all(config, index, restricted=None, key_limit=None, start_source_index=0, start_byte_offset=0):
     """
     Scans for all the S3 files in the schema and creates a dummy cursor
@@ -47,14 +59,7 @@ def fetch_all(config, index, restricted=None, key_limit=None, start_source_index
     if key_limit:
         s3_objects = [o[1] for o in zip(range(key_limit), s3_objects)]
 
-    # bioindex's compressed-index workflow writes a bgzip index file alongside
-    # each data file (.json.gz.gzi or .json.gz.gzi.gz). S3 listing returns
-    # everything under the prefix, so without this filter the reader would
-    # try to parse the bgzip index as JSON records and fail.
-    def _is_data(o):
-        key = o['Key']
-        return not (key.endswith('.gzi') or key.endswith('.gzi.gz'))
-    s3_objects = filter(_is_data, s3_objects)
+    s3_objects = filter(is_data_object, s3_objects)
 
     # create a RecordSource for each object
     sources = [RecordSource.from_s3_object(obj) for obj in s3_objects]

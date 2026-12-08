@@ -61,6 +61,14 @@ def test_access_fields_are_carried_through():
     assert out["response_bytes"] == 41
 
 
+def test_export_fields_of_a_tool_call_are_carried_through():
+    # result_status, not status: status is the access log's http status
+    out = _format(tool="export", outcome="ok", export_id="0123456789abcdef01234567", result_status="pending")
+    assert out["export_id"] == "0123456789abcdef01234567"
+    assert out["result_status"] == "pending"
+    assert "status" not in out
+
+
 def test_ordinary_log_lines_carry_no_access_fields():
     assert not set(ACCESS_FIELDS) & _format().keys()
 

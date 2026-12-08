@@ -8,11 +8,13 @@ import pymysql
 
 from .api import bio
 from .api import enrichr
+from .api import export
 from .api import health
 from .api import portal
 from .api import raw
 from .api.mcp import McpDispatcher, build_mcp_apps
 from .lib import config
+from .lib.exports import build_export_service
 from .lib.portal_loader import build_portal_context, build_portal_contexts
 from .lib.portal_registry import get_registry, init_registry
 from .middleware.portal import PortalResolveMiddleware
@@ -77,25 +79,34 @@ mcp_dispatcher = McpDispatcher()
 @contextlib.asynccontextmanager
 async def lifespan(app):
     """
-    Build the portal registry, and the MCP servers of the portals that opted
-    in, before serving; stop the MCP servers and drop the connection pools on
-    the way out. A bad MCP setting fails startup rather than the first call.
+    Build the portal registry, the export service the portals share, and the
+    MCP servers of the portals that opted in, before serving; stop the MCP
+    servers and drop the connection pools on the way out. A bad MCP or export
+    setting fails startup rather than the first call.
     """
     _init_registry_from_env()
     _configure_thread_pool()
 
-    mcp_apps = build_mcp_apps(get_registry())
+    # first, because the MCP tools of the portals that export are built around it
+    export_service = build_export_service(get_registry())
+    app.state.export_service = export_service
 
-    # an MCP app serves nothing until its session manager is running
-    async with contextlib.AsyncExitStack() as stack:
-        for mcp_server, _ in mcp_apps.values():
-            await stack.enter_async_context(mcp_server.session_manager.run())
+    try:
+        mcp_apps = build_mcp_apps(get_registry(), export_service)
 
-        mcp_dispatcher.apps = {name: http_app for name, (_, http_app) in mcp_apps.items()}
-        try:
-            yield
-        finally:
-            mcp_dispatcher.apps = {}
+        # an MCP app serves nothing until its session manager is running
+        async with contextlib.AsyncExitStack() as stack:
+            for mcp_server, _ in mcp_apps.values():
+                await stack.enter_async_context(mcp_server.session_manager.run())
+
+            mcp_dispatcher.apps = {name: http_app for name, (_, http_app) in mcp_apps.items()}
+            try:
+                yield
+            finally:
+                mcp_dispatcher.apps = {}
+    finally:
+        # the app outlives its lifespan in tests, which start it again
+        app.state.export_service = None
 
     for ctx in get_registry():
         ctx.engine.dispose()
@@ -124,6 +135,7 @@ app.add_middleware(PortalResolveMiddleware, reserved_prefixes=RESERVED)
 
 # all the various routers for each api
 app.include_router(bio.router, prefix='/api/bio', tags=['bio'])
+app.include_router(export.router, prefix='/api/bio', tags=['export'])
 app.include_router(portal.router, prefix='/api/portal', tags=['portal'])
 app.include_router(raw.router, prefix='/api/raw', tags=['raw'])
 app.include_router(enrichr.router, prefix='/api/enrichr', tags=['enrichr'])
