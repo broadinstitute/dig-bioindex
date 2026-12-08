@@ -15,6 +15,7 @@ import datetime
 import gzip
 import hashlib
 import logging
+import math
 import os
 import re
 import time
@@ -242,6 +243,7 @@ class ExportService:
 
         with _input_errors():
             shape.compile_where(where)
+        _check_where_values(where)
 
         spec = ExportSpec(
             portal=ctx.name,
@@ -464,6 +466,36 @@ class ExportService:
 def _require_exports(ctx):
     if not ctx.config.exports_enabled:
         raise ToolInputError(NOT_ENABLED)
+
+
+_INT64 = range(-2 ** 63, 2 ** 63)
+
+
+def _unwritable(value):
+    """
+    Why a json value could not name an export, or None when it can. orjson,
+    which writes the spec an id is hashed from, writes NaN and the infinities
+    as null, so they would share an id with null and never compare equal to
+    themselves on the way back; an int outside 64 bits it cannot write at all.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return f'{value!r} is not a finite number'
+    if isinstance(value, int) and not isinstance(value, bool) and value not in _INT64:
+        return f'{value} is outside the signed 64-bit range'
+
+    inner = value.values() if isinstance(value, dict) else value if isinstance(value, (list, tuple)) else ()
+    for item in inner:
+        problem = _unwritable(item)
+        if problem is not None:
+            return problem
+    return None
+
+
+def _check_where_values(where):
+    for i, clause in enumerate(where or []):
+        problem = _unwritable(clause)
+        if problem is not None:
+            raise ToolInputError(f'where[{i}]: {problem}; an export cannot be asked for with it')
 
 
 def _resolve(ctx, index, keys):

@@ -686,6 +686,37 @@ def test_bad_where_is_refused_before_anything_is_read(service, ctx, store, runne
     assert fetched.calls == [] and runner.submitted == []
 
 
+NAN, INF = float('nan'), float('inf')
+
+
+@pytest.mark.parametrize('clause, problem', [
+    ({'field': 'p', 'op': '<', 'value': NAN}, 'not a finite number'),
+    ({'field': 'p', 'op': '>', 'value': INF}, 'not a finite number'),
+    ({'field': 'p', 'op': '<=', 'value': -INF}, 'not a finite number'),
+    ({'field': 'n', 'op': '=', 'value': 2 ** 63}, 'outside the signed 64-bit range'),
+    ({'field': 'n', 'op': '!=', 'value': -2 ** 63 - 1}, 'outside the signed 64-bit range'),
+    ({'field': 'n', 'op': 'in', 'value': [1, NAN]}, 'not a finite number'),
+    ({'field': 'n', 'op': 'in', 'value': [1, [2, {'x': 2 ** 64}]]}, 'outside the signed 64-bit range'),
+])
+def test_a_where_value_an_export_id_cannot_hold_is_refused(service, ctx, store, runner, fetched, clause, problem):
+    # orjson writes NaN and infinities as null, so they would share an id with
+    # null, and cannot write an int outside 64 bits at all
+    where = [{'field': 'g', 'op': '=', 'value': 'a'}, clause]
+
+    with pytest.raises(ToolInputError, match=rf'^where\[1\]: .*{problem}'):
+        _request(service, ctx, where=where)
+
+    assert fetched.calls == [] and runner.submitted == []
+    assert store.read_json(_keys(_spec().export_id).spec) is None
+
+
+@pytest.mark.parametrize('value', [2 ** 63 - 1, -2 ** 63, 1.7976931348623157e308, -0.0, True, None, [1, 'x', None]])
+def test_where_values_at_the_edges_of_what_an_id_can_hold_are_accepted(service, ctx, runner, value):
+    out = _request(service, ctx, where=[{'field': 'n', 'op': 'in', 'value': [value]}])
+
+    assert out['status'] == 'pending' and len(runner.submitted) == 1
+
+
 def test_wrong_key_count_is_an_input_error(service, ctx, runner):
     with pytest.raises(ToolInputError, match="takes 1 or 2 keys"):
         _request(service, ctx, keys=('a', 'b', 'c'))
