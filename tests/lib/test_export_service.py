@@ -271,6 +271,78 @@ def test_ready_returns_signed_url_and_manifest_fields(service, ctx, store, runne
     assert status['status'] == 'ready' and status['url'] == url
 
 
+# --- a manifest whose data is gone ----------------------------------------------
+
+def _finished(service, ctx, store, runner):
+    """
+    An export that was requested and whose job succeeded and published, with
+    its claim still there, as a finished job leaves it; then its data object
+    goes, as an expired one does. Returns the spec.
+    """
+    spec = _spec()
+    _request(service, ctx)
+    runner.states['job-0'] = ('succeeded', None)
+    manifest = _publish(store, spec)
+    assert _request(service, ctx)['status'] == 'ready'
+
+    store.delete(manifest['data_key'])
+    return spec
+
+
+def test_a_manifest_without_its_data_is_made_again(service, ctx, store, runner):
+    spec = _spec()
+    store.delete(_publish(store, spec)['data_key'])
+
+    out = _request(service, ctx)
+
+    # never a url to nothing: the stale manifest goes and the export is claimed afresh
+    assert out == {'export_id': spec.export_id, 'status': 'pending'}
+    assert not store.exists(_keys(spec.export_id).manifest)
+    assert runner.submitted == [(store.uri(_keys(spec.export_id).spec), spec.export_id)]
+
+
+def test_a_manifest_without_its_data_drops_the_finished_claim_and_resubmits(service, ctx, store, runner):
+    spec = _finished(service, ctx, store, runner)
+
+    out = _request(service, ctx)
+
+    assert out == {'export_id': spec.export_id, 'status': 'pending'}
+    assert len(runner.submitted) == 2
+    assert store.read_json(_keys(spec.export_id).spec)['job_id'] == 'job-1'
+    assert not store.exists(_keys(spec.export_id).manifest)
+
+
+def test_a_manifest_without_its_data_leaves_a_claim_that_is_still_running(service, ctx, store, runner, clock):
+    # another request saw the same stale manifest first and already claimed the export again
+    spec = _spec()
+    store.delete(_publish(store, spec)['data_key'])
+    claim = _claim(store, spec, created_at=clock.now, job_id='job-9')
+    runner.states['job-9'] = ('pending', None)
+
+    out = _request(service, ctx)
+
+    assert out == {'export_id': spec.export_id, 'status': 'pending'}
+    assert runner.submitted == []
+    assert store.read_json(_keys(spec.export_id).spec) == claim
+
+
+def test_status_of_a_manifest_without_its_data_is_unknown(service, ctx, store):
+    spec = _spec()
+    store.delete(_publish(store, spec)['data_key'])
+
+    assert service.status(ctx, spec.export_id) == {'export_id': spec.export_id, 'status': 'unknown'}
+    assert not store.exists(_keys(spec.export_id).manifest)
+
+
+def test_status_of_a_finished_export_whose_data_is_gone_is_unknown(service, ctx, store, runner):
+    spec = _finished(service, ctx, store, runner)
+
+    assert service.status(ctx, spec.export_id) == {'export_id': spec.export_id, 'status': 'unknown'}
+    assert not store.exists(_keys(spec.export_id).spec)
+    assert not store.exists(_keys(spec.export_id).manifest)
+    assert len(runner.submitted) == 1
+
+
 def test_failed_job_deletes_spec_then_resubmits(service, ctx, store, runner):
     spec = _spec()
     _request(service, ctx)

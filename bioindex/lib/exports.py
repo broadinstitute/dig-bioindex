@@ -256,7 +256,7 @@ class ExportService:
         export_id = spec.export_id
         paths = ExportKeys(self.prefix, ctx.name, export_id)
 
-        manifest = self.store.read_json(paths.manifest)
+        manifest = self._published(paths)
         if manifest is not None:
             return self._ready(export_id, manifest)
 
@@ -289,7 +289,7 @@ class ExportService:
 
         paths = ExportKeys(self.prefix, ctx.name, export_id)
 
-        manifest = self.store.read_json(paths.manifest)
+        manifest = self._published(paths)
         if manifest is not None:
             return self._ready(export_id, manifest)
 
@@ -340,6 +340,44 @@ class ExportService:
         self.store.write_json(paths.spec, {**claim, 'job_id': ref})
         return _pending(export_id)
 
+    def _published(self, paths):
+        """
+        The manifest of an export whose data object is there to hand out, or
+        None. A manifest can outlive its data (an object expired or deleted),
+        and would then hand out a url to nothing. It is deleted, and with it
+        the claim of the finished job that made it, so the export is as if it
+        had never been made, and can be made again.
+        """
+        manifest = self.store.read_json(paths.manifest)
+        if manifest is None or self.store.exists(manifest['data_key']):
+            return manifest
+
+        log.warning('export %s has a manifest but no data object; dropping it', paths.export_id)
+        self.store.delete(paths.manifest)
+
+        # a claim whose job is still at work is a request that found this
+        # first and made the export again; any other is the old job's
+        claim = self.store.read_json(paths.spec)
+        if claim is not None and not self._running(claim):
+            self._drop_claim(paths, claim)
+
+        return None
+
+    def _young(self, claim):
+        return self.clock() - claim['created_at'] < UNSTARTED_CLAIM_SECONDS
+
+    def _running(self, claim):
+        """
+        Whether a claim's job may still be at work: one the runner says is, or
+        one too young to be given up on, as _follow judges it.
+        """
+        ref = claim.get('job_id')
+        if ref is None:
+            return self._young(claim)
+
+        state, _ = self.runner.status(ref)
+        return state == 'pending' or (state == 'unknown' and self._young(claim))
+
     def _follow(self, export_id, paths, claim):
         """
         What a claim says of its export. None for a claim abandoned before its
@@ -347,7 +385,7 @@ class ExportService:
         again.
         """
         ref = claim.get('job_id')
-        young = self.clock() - claim['created_at'] < UNSTARTED_CLAIM_SECONDS
+        young = self._young(claim)
 
         if ref is None:
             if young:
