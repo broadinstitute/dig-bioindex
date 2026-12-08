@@ -16,7 +16,7 @@ from mcp.server.mcpserver import MCPServer
 
 import bioindex.api.mcp as mcp_api
 import bioindex.server as server
-from bioindex.lib import agent_tools
+from bioindex.lib import agent_tools, shape
 from bioindex.log_config import JsonFormatter
 
 from .helpers import HOST, app_client, rpc, stub_ctx
@@ -252,6 +252,73 @@ def test_unexpected_error_is_masked_and_logged(client, monkeypatch, caplog):
     assert tracebacks == errors
 
 
+def _sized(n):
+    """
+    A result that serializes to exactly n bytes.
+    """
+    padding = n - len(b'{"p":""}')
+    return {"p": "x" * padding}
+
+
+def test_a_result_over_the_cap_is_refused_whole_and_logged(monkeypatch, caplog):
+    monkeypatch.setattr(agent_tools, "lookup_rsid", lambda ctx, rsid: _sized(1001))
+    caplog.set_level(logging.INFO)
+
+    with app_client([stub_ctx("a", mcp_max_result_bytes=1000)], monkeypatch) as c:
+        result = _call(c, "lookup_rsid", {"rsid": "rs1"})
+
+    assert result["isError"] is True
+    # after the SDK's own "Error executing tool ..." prefix
+    assert _text(result).endswith(": result is 1001 bytes, over the 1000 byte limit; narrow the call")
+
+    [record] = _tool_records(caplog)
+    assert record.outcome == "refused" and record.levelno == logging.INFO
+    assert record.result_bytes == 1001 and not record.exc_info
+
+    # never cut silently, and never taken for a crash
+    tracebacks = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert tracebacks == []
+
+
+def test_a_result_at_the_cap_is_served(monkeypatch):
+    monkeypatch.setattr(agent_tools, "lookup_rsid", lambda ctx, rsid: _sized(1000))
+
+    with app_client([stub_ctx("a", mcp_max_result_bytes=1000)], monkeypatch) as c:
+        result = _call(c, "lookup_rsid", {"rsid": "rs1"})
+
+    assert result["isError"] is False
+    assert len(_text(result).encode()) == 1000
+
+
+def test_the_cap_counts_bytes_not_characters(monkeypatch):
+    # 400 three-byte characters: 400 characters, but over 1000 bytes
+    monkeypatch.setattr(agent_tools, "lookup_rsid", lambda ctx, rsid: {"p": "€" * 400})
+
+    with app_client([stub_ctx("a", mcp_max_result_bytes=1000)], monkeypatch) as c:
+        result = _call(c, "lookup_rsid", {"rsid": "rs1"})
+
+    assert result["isError"] is True and "over the 1000 byte limit" in _text(result)
+
+
+def test_a_query_that_render_held_to_the_cap_is_not_refused(monkeypatch):
+    # query cuts its own rows to fit; the backstop must leave what it kept alone
+    def query_index(ctx, index, keys, **kw):
+        rows = [{"g": f"gene-{i}", "s": "€" * 40} for i in range(200)]
+        selection = shape.Selection(rows=rows, matched_scanned=200, complete=True, stop_reason=None,
+                                    bytes_scanned=1, bytes_total=1, ordered=False)
+        return shape.render(selection, fields=None, max_string=500,
+                            max_result_bytes=ctx.config.mcp_max_result_bytes, meta={"index": index, "keys": keys})
+
+    monkeypatch.setattr(agent_tools, "query_index", query_index)
+
+    with app_client([stub_ctx("a", mcp_max_result_bytes=2000)], monkeypatch) as c:
+        result = _call(c, "query", {"index": "gene-finder", "keys": ["T2D"]})
+
+    out = json.loads(_text(result))
+    assert result["isError"] is False
+    assert 0 < out["returned"] < 200 and "rows dropped" in out["note"]
+
+
 def test_portal_without_opt_in_is_404(client):
     status, body = rpc(client, "off", "tools/list")
     assert status == 404
@@ -475,8 +542,10 @@ def test_json_log_includes_tool_fields():
     record = logging.LogRecord(name="bioindex.mcp", level=logging.INFO, pathname=__file__,
                                lineno=1, msg="tool", args=(), exc_info=None)
     record.tool = "query"
-    record.outcome = "ok"
+    record.outcome = "refused"
+    record.result_bytes = 70000
 
     payload = json.loads(JsonFormatter().format(record))
 
-    assert payload["tool"] == "query" and payload["outcome"] == "ok"
+    assert payload["tool"] == "query" and payload["outcome"] == "refused"
+    assert payload["result_bytes"] == 70000

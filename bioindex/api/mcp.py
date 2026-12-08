@@ -129,7 +129,7 @@ def _registrar(server, ctx, gate, busy_wait):
             # the blocking part: the database and S3 reads, and the encoding
             try:
                 result = fn(**kwargs)
-                text = orjson.dumps(result, default=_json_default).decode()
+                encoded = orjson.dumps(result, default=_json_default)
             except agent_tools.ToolInputError as e:
                 _log(logging.INFO, 'input_error', start, fields)
                 raise ToolError(str(e)) from e
@@ -141,8 +141,18 @@ def _registrar(server, ctx, gate, busy_wait):
                 _log(logging.ERROR, 'error', start, fields, exc_info=True)
                 raise ToolError(INTERNAL_ERROR) from e
 
+            # The last resort. Each tool holds its own result to the limit,
+            # but one that still comes out over it would flood the agent's
+            # context, so it is refused whole: a result cut here, where no
+            # note can say what went, would read as complete.
+            limit = ctx.config.mcp_max_result_bytes
+
+            if len(encoded) > limit:
+                _log(logging.INFO, 'refused', start, dict(fields, result_bytes=len(encoded)), result)
+                raise ToolError(f'result is {len(encoded)} bytes, over the {limit} byte limit; narrow the call')
+
             _log(logging.INFO, 'ok', start, fields, result)
-            return text
+            return encoded.decode()
 
         # async, so that the SDK awaits it on the event loop rather than
         # starting a worker thread for it; wraps() keeps fn's typed signature

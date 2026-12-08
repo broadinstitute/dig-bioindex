@@ -30,6 +30,7 @@ TOOL_FIELDS = (
     'outcome',
     'rows',
     'bytes_scanned',
+    'result_bytes',
     'export_id',
 )
 
