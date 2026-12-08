@@ -72,6 +72,37 @@ def test_a_clean_read_runs_bgzip_once(bgzip):
     assert len(calls) == 1
 
 
+def test_an_early_stop_is_not_retried_and_cleans_up_bgzip(bgzip, monkeypatch):
+    calls = bgzip()
+    procs = []
+    launch = reader_mod.subprocess.Popen
+    monkeypatch.setattr("bioindex.lib.reader.subprocess.Popen",
+                        lambda cmd, *a, **kw: (procs.append(launch(cmd, *a, **kw)), procs[-1])[1])
+
+    r = _reader()
+    r.set_stop_condition(lambda: r.count >= 2)
+
+    assert list(r.records) == ALL_RECORDS[:2]
+    assert len(calls) == 1
+    assert not r.at_end
+
+    # the subprocess was closed and reaped, as when a read is abandoned
+    assert procs[0].stdout.closed
+    assert procs[0].returncode is not None
+
+
+def test_an_early_stop_is_not_mistaken_for_a_failed_read(bgzip, no_backoff):
+    # bgzip would go on to die non-zero after four records; stopping at two
+    # means that is never looked at, so there is nothing to retry
+    calls = bgzip(fail_attempts=(0,), truncate_after=4)
+
+    r = _reader()
+    r.set_stop_condition(lambda: r.count >= 2)
+
+    assert list(r.records) == ALL_RECORDS[:2]
+    assert len(calls) == 1
+
+
 def test_bgzip_is_launched_with_the_resolved_credentials(bgzip, monkeypatch):
     frozen = types.SimpleNamespace(access_key="AKIA", secret_key="shh", token="tok")
     monkeypatch.setattr(reader_mod._session, "get_credentials",

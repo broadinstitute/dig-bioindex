@@ -1,8 +1,6 @@
 # 3.11 suits the pins in requirements.txt: orjson 3.11.6 publishes no wheel
-# below 3.10, and botocore 1.20 installs on 3.12 but dies importing
-# botocore.vendored.six.moves. That is a constraint of these pins rather than
-# of bioindex, which also runs on 3.12 against a newer resolved set - see
-# python_requires in setup.py.
+# below 3.10. The same pins also install and pass the tests on 3.12, which
+# the deployed image runs - see python_requires in setup.py.
 FROM --platform=linux/amd64 python:3.11-slim AS build
 
 RUN apt-get update && \
