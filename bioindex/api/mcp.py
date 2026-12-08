@@ -141,6 +141,12 @@ def _log(level, outcome, start, fields, result=None, exc_info=False):
         if 'bytes_scanned' in result:
             extra['bytes_scanned'] = result['bytes_scanned']
 
+        # an export payload is outcome ok whatever became of the export, so
+        # what did is logged beside it, to follow one export through its calls
+        if 'export_id' in result:
+            extra['export_id'] = result['export_id']
+            extra['result_status'] = result.get('status')
+
     logger.log(level, 'tool', exc_info=exc_info, extra=extra)
 
 

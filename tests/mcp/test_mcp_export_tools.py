@@ -3,6 +3,7 @@ The export and export_status tools: registered only where exports are on, and
 their payloads, of any status, are results an agent reads rather than errors.
 """
 import json
+import logging
 
 import orjson
 import pytest
@@ -102,6 +103,34 @@ def test_mcp_export_returns_payload_not_error(monkeypatch, status):
                        _call(client, "export_status", {"export_id": EXPORT_ID})):
             assert result["isError"] is False
             assert json.loads(result["content"][0]["text"]) == payload
+
+
+@pytest.mark.parametrize("status", PAYLOADS)
+def test_an_export_call_logs_its_export_id_and_status(monkeypatch, caplog, status):
+    # every export payload is outcome ok; what became of the export is in the payload
+    caplog.set_level(logging.INFO)
+
+    with _exporting(monkeypatch, FakeExportService(PAYLOADS[status])) as client:
+        _call(client, "export", {"index": "gene-finder"})
+        _call(client, "export_status", {"export_id": EXPORT_ID})
+
+    records = [r for r in caplog.records if r.name == "bioindex.mcp"]
+    assert [(r.tool, r.outcome, r.export_id, r.result_status) for r in records] == [
+        ("export", "ok", EXPORT_ID, status),
+        ("export_status", "ok", EXPORT_ID, status),
+    ]
+
+
+def test_other_tools_log_no_export_fields(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(mcp_api.agent_tools, "lookup_rsid", lambda ctx, rsid: {"status": "x", "varId": "1:2:A:G"})
+
+    with _exporting(monkeypatch, FakeExportService()) as client:
+        _call(client, "lookup_rsid", {"rsid": "rs1"})
+
+    record, = [r for r in caplog.records if r.name == "bioindex.mcp"]
+    assert record.tool == "lookup_rsid"
+    assert not hasattr(record, "export_id") and not hasattr(record, "result_status")
 
 
 def test_the_result_is_compact_json(monkeypatch):
