@@ -214,9 +214,9 @@ def estimate_read_bytes(reader, index) -> int:
 @dataclasses.dataclass
 class ExportService:
     """
-    Starts exports and reports on them, for the HTTP routes and the MCP tools
-    alike. It keeps nothing of its own: all it knows of an export is in the
-    store and the runner, so any web task can answer for any export.
+    Starts exports and reports on them, for the MCP tools. It keeps nothing of
+    its own: all it knows of an export is in the store and the runner, so any
+    web task can answer for any export.
 
     Every payload has `export_id` and `status`. Errors from the store, runner
     and budget propagate, for the transport to map.
@@ -657,9 +657,17 @@ def export_settings(configs) -> SimpleNamespace | None:
 def build_export_service(contexts) -> ExportService | None:
     """
     The one export service a process's portals share, or None when none of
-    them exports.
+    them exports. A portal that exports without MCP is refused with a
+    ValueError.
     """
     enabled = [ctx for ctx in contexts if ctx.config.exports_enabled]
+
+    # Exports are offered only through the MCP tools, so a portal that exports without MCP offers nothing.
+    without_mcp = sorted(ctx.name for ctx in enabled if not ctx.config.mcp_enabled)
+    if without_mcp:
+        raise ValueError('BIOINDEX_EXPORTS_ENABLED requires BIOINDEX_MCP_ENABLED; '
+                         'these portals export without MCP: ' + ', '.join(without_mcp))
+
     settings = export_settings(ctx.config for ctx in enabled)
     if settings is None:
         return None

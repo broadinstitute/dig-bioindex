@@ -1240,6 +1240,7 @@ MINIMAL = {
     'BIOINDEX_RDS_USERNAME': 'user',
     'BIOINDEX_RDS_PASSWORD': 'pass',
     'BIOINDEX_BIO_SCHEMA': 'testbio',
+    'BIOINDEX_MCP_ENABLED': 'true',
 }
 
 
@@ -1264,6 +1265,30 @@ def test_build_refuses_settings_that_differ(tmp_path):
 
     with pytest.raises(RuntimeError, match='export_max_bytes differs'):
         build_export_service(contexts)
+
+
+def test_build_refuses_exports_without_mcp(tmp_path):
+    local = dict(BIOINDEX_EXPORTS_ENABLED='true', BIOINDEX_EXPORT_STORE='local',
+                 BIOINDEX_EXPORT_LOCAL_DIR=str(tmp_path))
+    contexts = [
+        _portal('b', BIOINDEX_MCP_ENABLED='false', **local),
+        _portal('c', **local),
+        _portal('a', BIOINDEX_MCP_ENABLED='false', **local),
+    ]
+
+    with pytest.raises(ValueError) as e:
+        build_export_service(contexts)
+
+    message = str(e.value)
+    assert 'a, b' in message          # every such portal, sorted
+    assert 'c' not in message.split(':')[-1]
+    assert 'BIOINDEX_EXPORTS_ENABLED' in message and 'BIOINDEX_MCP_ENABLED' in message
+
+
+def test_build_checks_mcp_before_the_store():
+    # without a store the service used to warn and give up; exports without MCP are refused first
+    with pytest.raises(ValueError, match='BIOINDEX_MCP_ENABLED'):
+        build_export_service([_portal('a', BIOINDEX_MCP_ENABLED='false', BIOINDEX_EXPORTS_ENABLED='true')])
 
 
 def test_build_ignores_settings_of_portals_without_exports(tmp_path):
