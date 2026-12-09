@@ -214,9 +214,9 @@ def estimate_read_bytes(reader, index) -> int:
 @dataclasses.dataclass
 class ExportService:
     """
-    Starts exports and reports on them, for the HTTP routes and the MCP tools
-    alike. It keeps nothing of its own: all it knows of an export is in the
-    store and the runner, so any web task can answer for any export.
+    Starts exports and reports on them, for the MCP tools. It keeps nothing of
+    its own: all it knows of an export is in the store and the runner, so any
+    web task can answer for any export.
 
     Every payload has `export_id` and `status`. Errors from the store, runner
     and budget propagate, for the transport to map.

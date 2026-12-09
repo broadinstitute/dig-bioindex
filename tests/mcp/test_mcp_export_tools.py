@@ -342,12 +342,12 @@ def test_the_tools_hold_the_payload_to_the_portals_result_limit(monkeypatch):
             assert body["url"] == payload["url"]
 
 
-def test_http_returns_the_payload_unchanged(monkeypatch):
-    # the limit is for an agent's context; a client of the route is not an agent
-    payload = _ready(_preview(60))
-
-    with _exporting(monkeypatch, FakeExportService(payload), mcp_max_result_bytes=200) as client:
-        assert client.get(f"/a/api/bio/export/{EXPORT_ID}").json() == payload
+def test_exports_have_no_http_route(monkeypatch):
+    # exports are for MCP callers only; the tools are the one way in
+    with _exporting(monkeypatch, FakeExportService(PAYLOADS["ready"])) as client:
+        assert client.post("/a/api/bio/export/gene-finder", json={}).status_code == 404
+        assert client.get(f"/a/api/bio/export/{EXPORT_ID}").status_code == 404
+        assert EXPORT_TOOLS <= set(_tools(client, "a"))
 
 
 # --- startup ------------------------------------------------------------------------
