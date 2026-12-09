@@ -363,6 +363,14 @@ def test_startup_rejects_disagreeing_export_settings(monkeypatch, tmp_path):
             pass
 
 
+def test_startup_rejects_exports_without_mcp(monkeypatch, tmp_path):
+    contexts = [stub_ctx("a", mcp_enabled=False, exports_enabled=True, **export_settings(tmp_path))]
+
+    with pytest.raises(ValueError, match="BIOINDEX_MCP_ENABLED"):
+        with app_client(contexts, monkeypatch):
+            pass
+
+
 def test_settings_of_a_portal_that_does_not_export_cannot_stop_startup(monkeypatch, tmp_path):
     contexts = [
         stub_ctx("a", exports_enabled=True, **export_settings(tmp_path)),
