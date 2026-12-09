@@ -49,7 +49,6 @@ def test_mcp_export_tools_only_when_enabled(monkeypatch):
     contexts = [
         stub_ctx("both", exports_enabled=True),
         stub_ctx("mcp_only"),
-        stub_ctx("exports_only", mcp_enabled=False, exports_enabled=True),
     ]
 
     with exporting(contexts, monkeypatch, service) as client:

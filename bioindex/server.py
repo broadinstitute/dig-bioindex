@@ -87,24 +87,18 @@ async def lifespan(app):
 
     # first, because the MCP tools of the portals that export are built around it
     export_service = build_export_service(get_registry())
-    app.state.export_service = export_service
+    mcp_apps = build_mcp_apps(get_registry(), export_service)
 
-    try:
-        mcp_apps = build_mcp_apps(get_registry(), export_service)
+    # an MCP app serves nothing until its session manager is running
+    async with contextlib.AsyncExitStack() as stack:
+        for mcp_server, _ in mcp_apps.values():
+            await stack.enter_async_context(mcp_server.session_manager.run())
 
-        # an MCP app serves nothing until its session manager is running
-        async with contextlib.AsyncExitStack() as stack:
-            for mcp_server, _ in mcp_apps.values():
-                await stack.enter_async_context(mcp_server.session_manager.run())
-
-            mcp_dispatcher.apps = {name: http_app for name, (_, http_app) in mcp_apps.items()}
-            try:
-                yield
-            finally:
-                mcp_dispatcher.apps = {}
-    finally:
-        # the app outlives its lifespan in tests, which start it again
-        app.state.export_service = None
+        mcp_dispatcher.apps = {name: http_app for name, (_, http_app) in mcp_apps.items()}
+        try:
+            yield
+        finally:
+            mcp_dispatcher.apps = {}
 
     for ctx in get_registry():
         ctx.engine.dispose()

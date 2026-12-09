@@ -1285,7 +1285,7 @@ def test_build_refuses_exports_without_mcp(tmp_path):
     assert 'BIOINDEX_EXPORTS_ENABLED' in message and 'BIOINDEX_MCP_ENABLED' in message
 
 
-def test_build_checks_mcp_before_the_store(tmp_path):
+def test_build_checks_mcp_before_the_store():
     # without a store the service used to warn and give up; exports without MCP are refused first
     with pytest.raises(ValueError, match='BIOINDEX_MCP_ENABLED'):
         build_export_service([_portal('a', BIOINDEX_MCP_ENABLED='false', BIOINDEX_EXPORTS_ENABLED='true')])
