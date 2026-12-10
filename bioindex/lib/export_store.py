@@ -1,7 +1,8 @@
 """
 Where bulk exports are kept. The export service claims an export by creating
 its spec exactly once, and the export job streams the data file in; the stores
-here make those two things safe on a local directory and on S3.
+here make those two things safe on a local directory and on S3, and on S3
+behind a CloudFront distribution that hands out the download links.
 
 Keys are full object keys that already carry the export prefix (see
 exports.ExportKeys), so a store never needs to know the layout.
@@ -12,12 +13,19 @@ import io
 import os
 import pathlib
 import tempfile
+import urllib.parse
 from typing import BinaryIO, Callable, Protocol, runtime_checkable
 
 import boto3
 import botocore.config
 import botocore.exceptions
+import botocore.signers
 import orjson
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+from . import aws
 
 # An absent object is NoSuchKey to a GET, but a HEAD response has no body to
 # parse a code from, so botocore reports the bare status ('404') instead.
@@ -276,6 +284,55 @@ class S3ExportStore:
         return uri[len(prefix):]
 
 
+class CloudFrontExportStore(S3ExportStore):
+    """
+    Exports in an S3 bucket that a CloudFront distribution serves. Objects are
+    read and written through S3 exactly as before, so the export job and
+    `uri` are unchanged; only the download link differs, because it is a
+    CloudFront signed url (a canned policy) and not an S3 presigned one.
+
+    The key is parsed here, once, so one that cannot sign stops the process at
+    startup rather than failing the first download.
+    """
+
+    def __init__(self, bucket: str, domain: str, key_id: str, private_key_pem: bytes | str, client=None,
+                 clock: Callable[[], datetime.datetime] | None = None):
+        super().__init__(bucket, client)
+        self._domain = domain
+        self._clock = clock or (lambda: datetime.datetime.now(datetime.timezone.utc))
+        self._signer = botocore.signers.CloudFrontSigner(key_id, _rsa_signer(private_key_pem))
+
+    def signed_url(self, key, ttl):
+        # whole seconds, because that is all the url can say: the expiry
+        # reported to the caller is then the one CloudFront enforces, and is
+        # never later than the ttl allows
+        expires_at = (self._clock() + datetime.timedelta(seconds=ttl)).replace(microsecond=0)
+        url = f"https://{self._domain}/{urllib.parse.quote(key, safe='/')}"
+        return self._signer.generate_presigned_url(url, date_less_than=expires_at), expires_at
+
+
+def _rsa_signer(private_key_pem: bytes | str) -> Callable[[bytes], bytes]:
+    """
+    A function that signs a message with the key, in the form CloudFrontSigner
+    wants, or a ValueError if the key cannot sign.
+    """
+    pem = private_key_pem.encode() if isinstance(private_key_pem, str) else private_key_pem
+    try:
+        key = serialization.load_pem_private_key(pem, password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm) as e:
+        # TypeError is a passphrase-protected key, which has nobody to ask
+        raise ValueError(f"the CloudFront private key is not a usable PEM private key: {e}") from None
+    if not isinstance(key, rsa.RSAPrivateKey):
+        raise ValueError("the CloudFront private key must be an RSA key")
+
+    def sign(message: bytes) -> bytes:
+        # SHA-1 is what CloudFront verifies a signed url with; a stronger hash
+        # makes every url invalid, so do not upgrade it
+        return key.sign(message, padding.PKCS1v15(), hashes.SHA1())
+
+    return sign
+
+
 def _error_code(error: botocore.exceptions.ClientError):
     return error.response.get('Error', {}).get('Code')
 
@@ -284,11 +341,17 @@ def _status(error: botocore.exceptions.ClientError):
     return error.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
 
 
-def make_store(settings) -> ExportStore | None:
+def make_store(settings, *, signing: bool = True) -> ExportStore | None:
     """
     The store the settings ask for, or None when exports have no store. A
     setting that cannot work is an error here, at startup, rather than on the
     first export.
+
+    `signing` is whether the caller hands out download links. Only the web
+    service does; the export job just moves objects, so it asks for no signing
+    and a CloudFront store then comes back as a plain S3 one, which never reads
+    the private key and so never needs to be allowed to. The other kinds ignore
+    it.
     """
     kind = settings.export_store
     if not kind:
@@ -305,7 +368,39 @@ def make_store(settings) -> ExportStore | None:
         return S3ExportStore(settings.export_bucket)
 
     if kind == 'cloudfront':
-        raise ValueError("export store 'cloudfront' is not available yet")
+        return _make_cloudfront_store(settings, signing)
 
     raise ValueError(
         f"unknown export store {kind!r}; BIOINDEX_EXPORT_STORE must be one of {', '.join(_STORE_KINDS)}")
+
+
+def _make_cloudfront_store(settings, signing: bool) -> S3ExportStore:
+    required = [('BIOINDEX_EXPORT_BUCKET', settings.export_bucket)]
+    if signing:
+        required += [
+            ('BIOINDEX_EXPORT_CF_DOMAIN', settings.export_cf_domain),
+            ('BIOINDEX_EXPORT_CF_KEY_ID', settings.export_cf_key_id),
+            ('BIOINDEX_EXPORT_CF_PRIVATE_KEY_SECRET', settings.export_cf_private_key_secret),
+        ]
+    missing = [name for name, value in required if not value]
+    if missing:
+        raise ValueError(f"export store 'cloudfront' needs {', '.join(missing)}")
+
+    if not signing:
+        return S3ExportStore(settings.export_bucket)
+
+    # every link is built as https://<domain>/<key>, so a scheme, a path or
+    # stray whitespace (a newline pasted in with it) would make each one wrong
+    domain = settings.export_cf_domain
+    if '/' in domain or any(c.isspace() for c in domain):
+        raise ValueError(f'BIOINDEX_EXPORT_CF_DOMAIN must be a bare host name, without a scheme, '
+                         f'path or whitespace; got {domain!r}')
+
+    secret_id = settings.export_cf_private_key_secret
+    secret = aws.secret_lookup(secret_id)
+    pem = secret.get('private_key') if isinstance(secret, dict) else None
+    if not pem:
+        raise ValueError(f"secret {secret_id!r} has no 'private_key' for the CloudFront export store")
+
+    return CloudFrontExportStore(
+        settings.export_bucket, settings.export_cf_domain, settings.export_cf_key_id, pem)

@@ -730,8 +730,3 @@ def test_make_store_s3_needs_a_bucket():
 def test_make_store_local_needs_a_directory():
     with pytest.raises(ValueError, match='BIOINDEX_EXPORT_LOCAL_DIR'):
         make_store(_settings(export_store='local'))
-
-
-def test_make_store_cloudfront_is_not_available_yet():
-    with pytest.raises(ValueError, match="export store 'cloudfront' is not available yet"):
-        make_store(_settings(export_store='cloudfront', export_bucket='the-bucket'))
