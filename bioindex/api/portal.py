@@ -10,6 +10,7 @@ from ..lib.auth import restrictions
 from ..lib.portal_meta import query_datasets, query_phenotypes
 from ..lib.utils import nonce, profile
 from ..middleware.portal import get_portal_ctx
+from .responses import ORJSONResponse
 
 # create web server
 router = fastapi.APIRouter()
@@ -64,12 +65,12 @@ def revalidatable(handler):
         if http_cache.if_none_match(req.headers.get('if-none-match'), etag):
             return fastapi.Response(status_code=304, headers=_cache_headers(etag))
 
-        return fastapi.responses.ORJSONResponse(content, headers=_cache_headers(etag))
+        return ORJSONResponse(content, headers=_cache_headers(etag))
 
     return wrapper
 
 
-@router.get("/groups", response_class=fastapi.responses.ORJSONResponse)
+@router.get("/groups", response_class=ORJSONResponse)
 @revalidatable
 async def api_portal_groups(req: fastapi.Request):
     """
@@ -105,7 +106,7 @@ async def api_portal_groups(req: fastapi.Request):
     }
 
 
-@router.get("/restrictions", response_class=fastapi.responses.ORJSONResponse)
+@router.get("/restrictions", response_class=ORJSONResponse)
 async def api_portal_restrictions(req: fastapi.Request, response: fastapi.Response):
     """
     Returns all restrictions for the current user.
@@ -128,7 +129,7 @@ async def api_portal_restrictions(req: fastapi.Request, response: fastapi.Respon
     }
 
 
-@router.get("/phenotypes", response_class=fastapi.responses.ORJSONResponse)
+@router.get("/phenotypes", response_class=ORJSONResponse)
 @revalidatable
 async def api_portal_phenotypes(req: fastapi.Request, q: str = None):
     """
@@ -148,7 +149,7 @@ async def api_portal_phenotypes(req: fastapi.Request, q: str = None):
     }
 
 
-@router.get("/complications", response_class=fastapi.responses.ORJSONResponse)
+@router.get("/complications", response_class=ORJSONResponse)
 @revalidatable
 async def api_portal_complications(req: fastapi.Request, q: str = None):
     """
@@ -219,7 +220,7 @@ async def api_portal_complications(req: fastapi.Request, q: str = None):
         }
 
 
-@router.get("/datasets", response_class=fastapi.responses.ORJSONResponse)
+@router.get("/datasets", response_class=ORJSONResponse)
 @revalidatable
 async def api_portal_datasets(req: fastapi.Request, q: str = None):
     """
@@ -240,7 +241,7 @@ async def api_portal_datasets(req: fastapi.Request, q: str = None):
     }
 
 
-@router.get("/documentation", response_class=fastapi.responses.ORJSONResponse)
+@router.get("/documentation", response_class=ORJSONResponse)
 @revalidatable
 async def api_portal_documentation(req: fastapi.Request, q: str, group: str = None):
     """
@@ -273,7 +274,7 @@ async def api_portal_documentation(req: fastapi.Request, q: str, group: str = No
 
 
 # Returns all documentations for a given group, and any modification to default group md
-@router.get("/documentations", response_class=fastapi.responses.ORJSONResponse)
+@router.get("/documentations", response_class=ORJSONResponse)
 @revalidatable
 async def api_portal_documentations(req: fastapi.Request, q: str):
     portal = _require_portal(get_portal_ctx(req))
@@ -304,7 +305,7 @@ async def api_portal_documentations(req: fastapi.Request, q: str):
         }
 
 
-@router.get("/systems", response_class=fastapi.responses.ORJSONResponse)
+@router.get("/systems", response_class=ORJSONResponse)
 @revalidatable
 async def api_portal_systems(req: fastapi.Request):
     """
@@ -352,7 +353,7 @@ async def api_portal_systems(req: fastapi.Request):
         }
 
 
-@router.get("/links", response_class=fastapi.responses.ORJSONResponse)
+@router.get("/links", response_class=ORJSONResponse)
 @revalidatable
 async def api_portal_links(req: fastapi.Request, q: str = None, group: str = None):
     """

@@ -4,12 +4,13 @@ import fastapi
 from sqlalchemy import text
 
 from ..lib.portal_registry import get_registry
+from .responses import ORJSONResponse
 
 # create web server
 router = fastapi.APIRouter()
 
 
-@router.get('/health', response_class=fastapi.responses.ORJSONResponse)
+@router.get('/health', response_class=ORJSONResponse)
 async def api_health():
     """
     Liveness. The process answering at all is the whole check.
@@ -17,7 +18,7 @@ async def api_health():
     return {'status': 'ok'}
 
 
-@router.get('/ready', response_class=fastapi.responses.ORJSONResponse)
+@router.get('/ready', response_class=ORJSONResponse)
 async def api_ready(response: fastapi.Response):
     """
     Readiness. Round-trip a query against each portal's database - which
